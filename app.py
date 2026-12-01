@@ -138,7 +138,7 @@ URL_BUILDING = (
     "https://1drv.ms/x/c/e159fcf2d96e4b60/"
     "IQBMeXt0XDmHT4f-A042xKnQAVl576fJOGz2wN8KgN3hd5Q?e=6X3Y1o"
 )
-TARGET_SHEET = "2026.12"
+TARGET_SHEET = "2026.11"
 
 # 한 프로세스에서 OneDrive 다운로드를 직렬화해 요청이 한꺼번에 몰리는 것을 줄인다.
 ONEDRIVE_LOCK = threading.Lock()
