@@ -488,7 +488,7 @@ def apply_excel_style(styler: pd.io.formats.style.Styler) -> pd.io.formats.style
 # ---------------------------------------------------------
 # 4. 화면 구성: 선택한 부가 기능 제거 후 핵심 메뉴만 유지
 # ---------------------------------------------------------
-tab_onedrive, tab_search, tab_manual, tab_edit = tab_onedrive, tab_search, tab_manual, tab_edit, tab_bulk, tab_hw = st.tabs(
+tab_onedrive, tab_search, tab_manual, tab_edit, tab_bulk, tab_hw = st.tabs(
     [
         "🌐 원드라이브 실시간 수량",
         "🔎 단가 검색",
