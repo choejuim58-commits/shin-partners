@@ -17,7 +17,8 @@ import pandas as pd
 import requests
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
-
+import bulk_register
+import hardware_prices
 
 # ---------------------------------------------------------
 # 0. Streamlit 기본 설정
@@ -487,15 +488,16 @@ def apply_excel_style(styler: pd.io.formats.style.Styler) -> pd.io.formats.style
 # ---------------------------------------------------------
 # 4. 화면 구성: 선택한 부가 기능 제거 후 핵심 메뉴만 유지
 # ---------------------------------------------------------
-tab_onedrive, tab_search, tab_manual, tab_edit = st.tabs(
+tab_onedrive, tab_search, tab_manual, tab_edit = tab_onedrive, tab_search, tab_manual, tab_edit, tab_bulk, tab_hw = st.tabs(
     [
         "🌐 원드라이브 실시간 수량",
         "🔎 단가 검색",
         "✏️ 개별 수동 등록",
         "🛠️ 데이터 직접 수정/삭제",
+        "📝 AI 품목 일괄등록",
+        "🔩 철물 단가 관리",
     ]
 )
-
 
 # --- 탭 1: OneDrive 실시간 수량 ---
 with tab_onedrive:
@@ -760,3 +762,16 @@ with tab_edit:
                 st.error(f"수정사항 저장에 실패했습니다: {exc}")
     else:
         st.info("수정할 단가 데이터가 없거나 Google Sheets를 읽지 못했습니다.")
+
+# --- 탭 5: AI 품목 일괄등록 ---
+with tab_bulk:
+    try:
+        _df_bulk = get_gs_data()
+    except Exception as exc:
+        _df_bulk = pd.DataFrame()
+        st.warning(f"단가표를 읽지 못했습니다(단가는 빈칸으로 출력됩니다): {exc}")
+    bulk_register.render_bulk_tab(_df_bulk, get_gs_connection())
+
+# --- 탭 6: 철물 단가 관리 ---
+with tab_hw:
+    hardware_prices.render_hardware_tab(get_gs_connection())
