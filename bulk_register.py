@@ -1,0 +1,787 @@
+"""bulk_register.py — 품목거래일괄등록 자동 작성
+
+원칙
+- 입력 문장에서 '무엇을(이름/규격/수량)'만 뽑는다. (정규식, 필요하면 Claude로 확장 가능)
+- 규격 확정은 AI 추측이 아니라 [사용자 입력 > 승인된 프로필 > 품목코드 DB 유일 규격] 순서로만 한다.
+- 선택한 구분(합판상/수입상) 밖의 데이터는 절대 자동 매칭하지 않는다.
+- 불확실하면 '확인 필요'로 남기고 엑셀 출력에서 제외한다.
+"""
+from __future__ import annotations
+
+import io
+import re
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+NUM = r"\d+(?:\.\d+)?"
+UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
+DIVISIONS = ["합판상", "수입상"]
+LOCATION = "본사"  # 입출고장소 고정
+
+TEMPLATE_COLS = [
+    "입출고장소", "품목코드", "바코드", "품목명/규격",
+    "상세규격", "단위", "수량", "중량", "길이", "단가", "공급가액", "부가세", "비고",
+]
+
+# §6 규격 프로필 DB (관리자 승인된 값만 사용). 운영 시 Google Sheets 'spec_profiles' 탭에서 관리.
+PROFILE_COLS = [
+    "품목종류", "키워드", "적용구분", "기본두께", "기본폭", "기본길이",
+    "규격단위", "변경가능항목", "허용두께", "기본수량단위", "자동보완허용", "승인여부", "제외키워드",
+]
+SEED_PROFILES = pd.DataFrame(
+    [
+        ["계단재", "계단재;계단판재", "*", None, 300, 3600, "mm", "두께;길이", "30;38", "개", "Y", "Y", "부속;대봉;소봉;반봉;홈;핸드레일"],
+        ["합판류(4x8)", "합판;오꾸메;MDF;집성목;집성판재;MLH;콤비;알비자;낙엽송;태고;오징어;코아;자작;OSB", "*", None, 1220, 2440, "mm", "두께", "", "장", "Y", "Y", ""],
+    ],
+    columns=PROFILE_COLS,
+)
+
+# §7-2 승인된 규격 변환 규칙 (승인여부=Y 인 것만 적용)
+RULE_COLS = ["키워드", "두께입력", "두께변환", "제외토큰", "별칭입력", "별칭변환", "승인여부", "설명"]
+SEED_RULES = pd.DataFrame(
+    [
+        ["오꾸메", 17.5, 18, "", "", "", "Y", "입력 17.5T → 품목코드 DB의 18T"],
+        ["MDF", None, None, "고밀도", "", "", "Y", "표시 없으면 일반 MDF (고밀도는 '고밀도'라고 적었을 때만)"],
+        ["MDF", None, None, "!(국산)", "", "", "Y", "고밀도(국산)은 사용 안 함"],
+        ["멀바우", None, None, "", "계단재", "계단판재", "Y", "멀바우는 DB에 '계단판재'로 등록됨"],
+        ["", None, None, "", "계단재", "계단판재", "Y", "계단재 ↔ 계단판재 (전체 적용)"],
+        ["", None, None, "", "집성목", "집성판재", "Y", "집성목 ↔ 집성판재 (전체 적용)"],
+        ["석고", None, None, "!크라우프;!KCC", "", "", "Y", "석고보드는 모두 (자이) 기준"],
+        ["고무나무", None, None, "!(사이드);!중국산", "", "", "Y", "고무나무는 항상 (탑)"],
+        ["각재", None, None, "!솔리드", "", "", "Y", "라왕 각재는 항상 집성"],
+        ["방부목", None, None, "크로바", "", "", "Y", "방부목은 일반 (크로바는 적었을 때만)"],
+        ["방부데크", None, None, "!무방부", "", "", "Y", "방부데크는 무방부 데크재가 아님"],
+        ["다루끼", None, None, "!(B급);(A급)", "", "", "Y", "소송다루끼: B급 사용 안 함, A급은 적었을 때만"],
+        ["자작합판", None, None, "러시아", "", "", "Y", "자작합판은 러시아라고 적었을 때만 러시아"],
+        ["히노끼", None, None, "단판무절;마사;유절", "", "", "Y", "히노끼: 유절·단판무절·마사는 적었을 때만 (집성목 기본은 무절·혼합)"],
+        ["라왕합판", None, None, "", "라왕합판", "일반합판(라왕)", "Y", "라왕합판은 코드에 '일반합판(라왕)'으로 저장됨"],
+        ["콤비", None, None, "", "MLH", "일반합판", "Y", "MLH 콤비 합판 = 일반합판(콤비)"],
+        ["핸드레일", None, None, "", "홈52", "52", "Y", "홈52 → 코드의 (52)"],
+        ["핸드레일", None, None, "", "홈42", "42", "Y", "홈42 → 코드의 (42)"],
+    ],
+    columns=RULE_COLS,
+)
+
+
+# ---------------------------------------------------------
+# 1. 입력 문장 파싱 (수량 / 규격 조각 추출)
+# ---------------------------------------------------------
+@dataclass
+class Parsed:
+    raw: str
+    name: str = ""
+    t: float | None = None
+    w: float | None = None
+    l: float | None = None
+    amb: list[float] = field(default_factory=list)  # 두께인지 길이인지 불명확한 숫자
+    qty: float | None = None
+    unit: str = ""
+    left: str = ""  # 수량을 뺀 입력 문구
+
+
+def extract_spec(text: str):
+    """텍스트에서 (품목명, 두께, 폭, 길이, 불명확 숫자들)을 뽑는다."""
+    s = text
+    t = w = l = None
+    amb: list[float] = []
+
+    # 합판 크기 약칭: 3*6(910×1820), 4*8(1220×2440)
+    m = re.search(r"(?<![\d.*xX×])([34])\s*[*xX×]\s*([68])(?![\d.*xX×])", s)
+    if m and (m.group(1), m.group(2)) in (("3", "6"), ("4", "8")):
+        w, l = (910.0, 1820.0) if m.group(1) == "3" else (1220.0, 2440.0)
+        s = s[: m.start()] + " " + s[m.end():]
+        m = None
+    else:
+        m = re.search(rf"({NUM})\s*[xX×*]\s*({NUM})(?:\s*[xX×*]\s*({NUM}))?", s)
+    if m:
+        if m.group(3):
+            t, w, l = float(m.group(1)), float(m.group(2)), float(m.group(3))
+        else:
+            w, l = float(m.group(1)), float(m.group(2))
+        s = s[: m.start()] + " " + s[m.end():]
+
+    m = re.search(rf"(?<![\d.])({NUM})\s*[Tt](?![A-Za-z])", s)
+    if m:
+        t = float(m.group(1))
+        s = s[: m.start()] + " " + s[m.end():]
+
+    s = re.sub(r"(?i)mm", " ", s)
+    for m in list(re.finditer(rf"(?<![\w.])({NUM})(?![\w.])", s)):
+        v = float(m.group(1))
+        if v >= 100 and l is None:
+            l = v
+        else:
+            amb.append(v)
+    s = re.sub(rf"(?<![\w.])({NUM})(?![\w.])", " ", s)
+
+    name = re.sub(r"[=＝\s]+", " ", s).strip()
+    return name, t, w, l, amb
+
+
+def parse_line(raw: str) -> Parsed:
+    s = raw.strip()
+    p = Parsed(raw=raw)
+    m = re.search(rf"[=＝]\s*({NUM})\s*{UNIT}?\s*$", s) or re.search(rf"\s({NUM})\s*{UNIT}\s*$", s)
+    left = s
+    if m:
+        p.qty = float(m.group(1))
+        p.unit = m.group(2) or ""
+        left = s[: m.start()]
+    p.left = left.strip(" =＝")
+    p.name, p.t, p.w, p.l, p.amb = extract_spec(left)
+    return p
+
+
+# ---------------------------------------------------------
+# 2. 프로필 / 후보 검색
+# ---------------------------------------------------------
+def _num(x):
+    return None if x is None or (isinstance(x, float) and pd.isna(x)) or str(x).strip() == "" else float(x)
+
+
+def _kw(r) -> str:
+    v = str(r["키워드"]).strip().lower()
+    return "" if v in ("nan", "none") else v
+
+
+def match_profiles(name: str, division: str, profiles: pd.DataFrame) -> list[pd.Series]:
+    hits = []
+    for _, r in profiles.iterrows():
+        if str(r["승인여부"]).strip().upper() != "Y":
+            continue
+        if str(r["적용구분"]).strip() not in ("*", "", division):
+            continue
+        kws = [k.strip().lower() for k in str(r["키워드"]).split(";") if k.strip()]
+        ex = [k.strip().lower() for k in str(r.get("제외키워드", "")).split(";") if k.strip() and k.strip() != "nan"]
+        if any(k in name.lower() for k in kws) and not any(k in name.lower() for k in ex):
+            hits.append(r)
+    return hits
+
+
+def _tol(v: float) -> float:
+    """근사 허용 폭: 두께·폭류(500 미만)는 1mm(14.5↔15, 89↔90), 크기류(500 이상)는 20mm(900↔910, 1800↔1820)."""
+    return 1.0 if v < 500 else 20.0
+
+
+def _near(nums: list[float], v: float, approx: bool):
+    if v in nums:
+        return 0.0
+    if not approx:
+        return None
+    best = min((abs(n - v) for n in nums), default=None)
+    return best if best is not None and best <= _tol(v) else None
+
+
+def _seq_dist(text: str, seq: list[float], approx: bool):
+    best = None
+    for m in re.finditer(rf"{NUM}(?:\s*[*xX×]\s*{NUM}){{1,2}}", text):
+        nums = [float(x) for x in re.findall(NUM, m.group(0))]
+        if len(nums) != len(seq):
+            continue
+        diffs = [abs(a - b) for a, b in zip(nums, seq)]
+        if all(d == 0 for d in diffs) or (approx and all(d <= _tol(b) for d, b in zip(diffs, seq))):
+            d = sum(diffs)
+            best = d if best is None else min(best, d)
+    return best
+
+
+def find_candidates(df: pd.DataFrame, tokens: list, hard: list[float], soft: list[float],
+                    seq: list[float] | None = None, approx: bool = False) -> list[int]:
+    """df['_text']에서 이름 토큰이 모두 있고, 수치 조건을 만족하는 행 인덱스.
+    hard : 후보 이름에 반드시 있어야 하는 수(사용자 입력 규격)
+    soft : 후보가 치수(100 이상 숫자)를 표기한 경우에만 일치해야 하는 수(프로필 보완값)
+    seq  : 입력한 t*w*l 순서가 그대로 있어야 하는 값
+    approx=True : 근사 허용. 가장 가까운 후보만 돌려준다.
+    """
+    out: list[tuple[float, int]] = []
+    for idx, text in df["_text"].items():
+        norm = re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", str(text))).lower()
+        if not all(any(re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", a)).lower() in norm
+                       for a in ([tk] if isinstance(tk, str) else tk)) for tk in tokens):
+            continue
+        nums = [float(x) for x in re.findall(NUM, str(text))]
+        has_dims = any(n >= 100 for n in nums)
+        dist, ok = 0.0, True
+        for h in hard:
+            d = _near(nums, h, approx)
+            if d is None:
+                ok = False
+                break
+            dist += d
+        if ok and has_dims:
+            for sv in soft:
+                d = _near(nums, sv, approx)
+                if d is None:
+                    ok = False
+                    break
+                dist += d
+        if ok and seq and has_dims:
+            d = _seq_dist(str(text), seq, approx)
+            if d is None:
+                ok = False
+            else:
+                dist = max(dist, d)
+        if ok:
+            out.append((dist, idx))
+    if approx and out:
+        m = min(d for d, _ in out)
+        return [i for d, i in out if d <= m + 1e-9]
+    return [i for _, i in out]
+
+
+def norm_type(x: str) -> str:
+    """품목군 이름 비교용: 괄호 설명 제거, 공백·대소문자 무시."""
+    return re.sub(r"\s+", "", re.sub(r"\(.*?\)", "", str(x))).lower()
+
+
+def fmt(v) -> str:
+    if v is None:
+        return ""
+    return f"{v:g}"
+
+
+def price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all: bool = False) -> list[int]:
+    """단가표(해당 구분)에서 입력과 맞는 행. 정확히 일치하는 행을 먼저, 없으면 근사 규격까지 허용."""
+    for approx in (False, True):
+        pc = _price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all, approx)
+        if pc:
+            return pc
+    return []
+
+
+def _price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all, approx) -> list[int]:
+    wl = [x for x in (fw, fl) if x is not None]
+    want = norm_type(" ".join(tokens))
+    tts = list(dict.fromkeys(x for x in (t_input, ft) if x is not None)) or [None]
+    for toks in (tokens, tokens_alt):
+        for tt in tts:
+            sq = [tt, fw, fl] if (typed_all and tt is not None and fw is not None and fl is not None) else None
+            pc = find_candidates(pp, toks, [tt] if tt is not None else [], wl, sq, approx)
+            pc = [i for i in pc if not any(x in str(pp.loc[i, "_text"]) for x in excl)]
+            if len(pc) > 1:  # 품목군 이름이 정확히 같은 행을 우선
+                same = [i for i in pc if norm_type(pp.loc[i, "_type"]) == want]
+                pc = same or pc
+            if pc:
+                return pc
+    return []
+
+
+def spec_str(t, w, l) -> str:
+    parts = [fmt(x) for x in (t, w, l)]
+    return "×".join(p for p in parts if p)
+
+
+# ---------------------------------------------------------
+# 3. 한 줄 분석
+# ---------------------------------------------------------
+def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
+                 code_df: pd.DataFrame, price_df: pd.DataFrame | None,
+                 rules: pd.DataFrame | None = None, hw: pd.DataFrame | None = None) -> dict:
+    rules = SEED_RULES.iloc[0:0] if rules is None else rules
+    code_df = code_df.reset_index(drop=True)
+    price_df = None if price_df is None else price_df.reset_index(drop=True)
+    p = parse_line(raw)
+
+    # 철물: 철물 단가표의 품목명과 정확히(또는 유일하게 포함) 일치하면 그 품목으로 확정
+    hw_part: list[int] = []
+    if hw is not None and not hw.empty:
+        import hardware_prices as hp
+
+        exact, hw_part = hp.hw_lookup(p.left, hw)
+        pick = exact[0] if len(exact) == 1 else (hw_part[0] if not exact and len(hw_part) == 1 else None)
+        if pick is not None:
+            r = hw.loc[pick]
+            issues, code = [], str(r["품목코드"]).strip()
+            if not code:
+                issues.append("철물 품목코드 미매핑 — [철물 단가 관리 > 품목코드 매핑]에서 연결 필요")
+            if p.qty is None:
+                issues.append("수량을 찾지 못함")
+            price = hp.sell_price(r["매입가"], division)
+            return {
+                "원본 입력": raw.strip(), "선택된 구분": division, "AI 분석 품목": r["품목"],
+                "입력된 규격": "", "자동 보완된 규격": "", "내부 최종 규격": "",
+                "수량": p.qty, "수량 단위": p.unit,
+                "규격 결정 근거": "철물 단가표 품목명 일치" if not issues else "사용자 확인 필요",
+                "매칭 상태": "확정" if not issues else "확인 필요",
+                "품목코드": code, "단가": price, "메모": "; ".join(issues),
+            }
+        if len(exact) > 1:
+            names = " / ".join(hw.loc[i, "품목"] for i in exact[:4])
+            return {
+                "원본 입력": raw.strip(), "선택된 구분": division, "AI 분석 품목": p.left,
+                "입력된 규격": "", "자동 보완된 규격": "", "내부 최종 규격": "",
+                "수량": p.qty, "수량 단위": p.unit, "규격 결정 근거": "사용자 확인 필요",
+                "매칭 상태": "확인 필요", "품목코드": "", "단가": None,
+                "메모": f"같은 이름의 철물 품목이 여러 건: {names}",
+            }
+    issues: list[str] = []
+    notes: list[str] = []      # 확인 필요는 아니지만 알려줄 내용
+    basis: dict[str, str] = {}
+    entered = spec_str(p.t, p.w, p.l) or (fmt(p.l) and f"길이 {fmt(p.l)}") or ""
+
+    t, w, l = p.t, p.w, p.l
+    for k, v in (("두께", t), ("폭", w), ("길이", l)):
+        if v is not None:
+            basis[k] = "사용자 직접 입력"
+
+    # 프로필
+    prof = None
+    hits = match_profiles(p.name, division, profiles)
+    if len(hits) > 1:
+        issues.append("여러 규격 프로필이 동시에 해당됨: " + ", ".join(h["품목종류"] for h in hits))
+    elif len(hits) == 1:
+        prof = hits[0]
+
+    changeable = str(prof["변경가능항목"]).split(";") if prof is not None else []
+    allowed_t = [float(x) for x in str(prof["허용두께"]).split(";") if x.strip()] if prof is not None else []
+
+    # 두께인지 불명확한 숫자 (예: 오꾸메 17.5)
+    if p.amb:
+        if prof is not None and "두께" in changeable and t is None and len(p.amb) == 1:
+            t = p.amb[0]
+            basis["두께"] = "사용자 직접 입력"
+            entered = (entered + " " if entered else "") + f"{fmt(t)}(두께로 해석)"
+        else:
+            issues.append(f"숫자 {', '.join(fmt(a) for a in p.amb)}이(가) 두께/길이 중 무엇인지 불명확")
+
+    # 승인된 규격 변환 규칙
+    t_input = t  # 변환 전 두께: 단가표는 판매 기준 규격(예: 17.5T)으로 되어 있을 수 있다
+    excl: list[str] = []
+    excl_always: list[str] = []
+    for _, r in rules.iterrows():
+        if str(r["승인여부"]).strip().upper() != "Y" or _kw(r) not in p.name.lower():
+            continue
+        for tok in str(r["제외토큰"]).split(";"):
+            tok = tok.strip()
+            if not tok or tok == "nan":
+                continue
+            always = tok.startswith("!")
+            tok = tok.lstrip("!")
+            core = re.sub(r"\s+", "", tok.strip("()[]/ "))
+            if always or core not in re.sub(r"\s+", "", p.name):
+                excl.append(tok)
+                if always:
+                    excl_always.append(tok)
+        ti, to = _num(r["두께입력"]), _num(r["두께변환"])
+        if ti is not None and to is not None and t == ti:
+            t = to
+            basis["두께"] = "승인된 규격 변환 규칙"
+
+    alias: dict[str, str] = {}
+    for _, r in rules.iterrows():
+        if (str(r["승인여부"]).strip().upper() == "Y" and _kw(r) in p.name.lower()
+                and str(r["별칭입력"]).strip() not in ("", "nan")):
+            alias[str(r["별칭입력"]).strip()] = str(r["별칭변환"]).strip()
+
+    user_dims = {"두께": t, "폭": w, "길이": l}
+    typed_all = all(v is not None for v in (t, w, l))
+    seq_in = [t, w, l] if typed_all else ([w, l] if (t is None and w is not None and l is not None) else None)
+    auto_filled: dict[str, float] = {}
+
+    # 프로필 기본값 보완 (승인 + 자동보완 허용인 경우만)
+    if prof is not None and str(prof["자동보완허용"]).upper() == "Y":
+        for key, col in (("두께", "기본두께"), ("폭", "기본폭"), ("길이", "기본길이")):
+            dv = _num(prof[col])
+            if user_dims[key] is None and dv is not None:
+                auto_filled[key] = dv
+                basis[key] = "승인된 기본 규격 프로필"
+    if prof is not None and "두께" in changeable and t is None and "두께" not in auto_filled:
+        if len(allowed_t) > 1:
+            issues.append(f"두께 누락 (가능: {', '.join(fmt(a) for a in allowed_t)}T) — 임의 선택 안 함")
+    if t is not None and allowed_t and t not in allowed_t:
+        issues.append(f"{fmt(t)}T는 프로필 허용 두께({', '.join(fmt(a) for a in allowed_t)}T)에 없음")
+
+    fw = w if w is not None else auto_filled.get("폭")
+    fl = l if l is not None else auto_filled.get("길이")
+    ft = t if t is not None else auto_filled.get("두께")
+
+    # 품목코드 후보 (선택한 구분 안에서만)
+    code, code_name = "", ""
+    status = "확인 필요"
+    tokens = p.name.split()
+    tokens_alt = [[tk, alias[tk]] if tk in alias else tk for tk in tokens]
+    pool = code_df[code_df["구분"].isin([division, "*"])]
+    hard = [x for x in (t, w, l) if x is not None]
+    soft = [x for x in (auto_filled.get("두께"), auto_filled.get("폭"), auto_filled.get("길이")) if x is not None]
+    # ① 단가표↔품목코드 대조표(기준)에서 먼저 찾는다
+    via_map = False
+    cands: list[int] = []
+    if tokens and price_df is not None and "_code" in price_df.columns:
+        pp0 = price_df[price_df["구분"] == division]
+        pp0 = pp0.assign(_type=pp0["_type"].fillna("") if "_type" in pp0 else "", _code=pp0["_code"].fillna(""))
+        mp = price_rows(
+            pp0, tokens, tokens_alt, t_input,
+            t if t is not None else auto_filled.get("두께"),
+            w if w is not None else auto_filled.get("폭"),
+            l if l is not None else auto_filled.get("길이"), excl, typed_all)
+        codes = set()
+        for i in mp:
+            cs = set(str(pp0.loc[i, "_code"]).split("|")) - {""}
+            codes = codes | cs if cs else codes | {"?"}   # 코드가 없는 행이 섞이면 확정하지 않는다
+        if len(codes) == 1 and "?" not in codes:
+            hit = [i for i in pool.index if str(pool.loc[i, "품목코드"]) == next(iter(codes))]
+            if len(hit) == 1:
+                cands, via_map = hit, True
+                issues[:] = [x for x in issues if not x.startswith("숫자")]
+    # ② 대조표에 없으면 코드 파일의 이름으로 찾는다
+    cond_hidden: list[int] = []
+    approx_used = False
+    if not via_map:
+        approx_used = False
+        for approx in (False, True):
+            pre = find_candidates(pool, tokens_alt, hard, soft, seq_in, approx) if tokens else []
+            pre = [i for i in pre if not any(x in str(pool.loc[i, "_text"]) for x in excl_always)]
+            cands = [i for i in pre if not any(x in str(pool.loc[i, "_text"]) for x in excl)]
+            cond_hidden = pre if (pre and not cands) else []
+            if cands or cond_hidden:
+                approx_used = approx
+                break
+
+    if not tokens:
+        issues.append("품목명을 찾지 못함")
+    elif not cands and cond_hidden:
+        shown = " / ".join(f"{pool.loc[i, '품목코드']}({pool.loc[i, '_text']})" for i in cond_hidden[:4])
+        issues.append(f"기본 품목이 없고 변형 품목만 있음 — 직접 선택 필요: {shown}")
+    elif not cands:
+        status = "미등록"
+        other = code_df[~code_df["구분"].isin([division, "*"])]
+        oc = find_candidates(other, tokens_alt, hard, soft)
+        hint = f" (참고: 다른 구분에 유사 품목 {len(oc)}건 — 자동 매칭 안 함)" if oc else ""
+        issues.append(f"'{division}' 품목코드에 없음{hint}")
+    elif len(cands) > 1:
+        shown = " / ".join(f"{pool.loc[i, '품목코드']}({pool.loc[i, '_text']})" for i in cands[:4])
+        issues.append(f"후보 {len(cands)}건 — 직접 선택 필요: {shown}")
+    else:
+        row = pool.loc[cands[0]]
+        code, code_name = str(row["품목코드"]), str(row["_text"])
+        if re.search(r"[\ue000-\uf8ff]", code):
+            issues.append("품목코드에 깨진 문자가 있어 자동 사용 불가 — 원본 코드 확인 필요")
+        _, ct, cw, cl, _ = extract_spec(code_name)
+        # 프로필/입력으로 못 채운 규격은 DB의 유일 규격으로 보완 (우선순위 4)
+        for key, cur, cv in (("두께", ft, ct), ("폭", fw, cw), ("길이", fl, cl)):
+            if cur is None and cv is not None:
+                if key == "두께":
+                    ft = cv
+                elif key == "폭":
+                    fw = cv
+                else:
+                    fl = cv
+                basis[key] = "내부 DB의 유일한 규격"
+        if approx_used or via_map:
+            # 입력한 규격과 정확히 같은 품목이 없어 가장 가까운 코드 규격을 사용 (예: 14.5 → 15, 3*6 → 910×1820)
+            typed_spec = spec_str(ft, fw, fl)
+            new_spec = ((ct if ct is not None else ft), (cw if cw is not None else fw), (cl if cl is not None else fl))
+            for key, old, cv in (("두께", ft, ct), ("폭", fw, cw), ("길이", fl, cl)):
+                if cv is not None and old is not None and old != cv:
+                    basis[key] = "근사 규격(가장 가까운 코드)"
+            ft, fw, fl = new_spec
+            if spec_str(ft, fw, fl) != typed_spec:
+                issues_note = f"입력 {typed_spec} → 코드 규격 {spec_str(ft, fw, fl)}로 근사 적용"
+                notes.append(issues_note)
+        status = "매칭"
+
+    if p.qty is None:
+        issues.append("수량을 찾지 못함")
+    if hw_part and len(hw_part) > 1 and status != "매칭":
+        issues.append("철물 후보: " + " / ".join(hw.loc[i, "품목"] for i in hw_part[:5]))
+
+    # 단가 (구분별 단가표: 철물도 같은 시트에 구분과 함께 올리면 동일 로직으로 조회)
+    price, price_note = None, ""
+    if status == "매칭" and not issues:
+        if price_df is None or price_df.empty:
+            price_note = "단가표 없음"
+        else:
+            pp = price_df[price_df["구분"] == division]
+            if "_type" not in pp.columns:
+                pp = pp.assign(_type="")
+            pp = pp.assign(_type=pp["_type"].fillna(""))
+            pc = price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all)
+            if "_code" in pp.columns and code:
+                # 품목코드가 정해졌으면 같은 코드의 단가 행으로 좁히거나(여러 건), 찾는다(없을 때)
+                has = lambda i: code in str(pp.loc[i, "_code"]).split("|")
+                by_code = [i for i in pp.index if has(i)]
+                if by_code and (not pc or len({pp.loc[i, "_price"] for i in pc}) > 1):
+                    pc = [i for i in pc if has(i)] or by_code
+            vals = {(None if pd.isna(pp.loc[i, "_price"]) else int(pp.loc[i, "_price"])) for i in pc}
+            if len(vals) == 1 and None not in vals:
+                price = vals.pop()
+            elif not pc:
+                price_note = "단가표에 단가 없음 — 단가는 빈칸으로 출력"
+            elif None in vals:
+                price_note = "단가표에 숫자 단가 없음(별도문의·0원) — 단가는 빈칸으로 출력"
+            else:
+                price_note = "단가 후보가 여러 건이라 단가는 빈칸으로 출력"
+
+    if issues:
+        basis_txt = "사용자 확인 필요"
+        final_status = status if status == "미등록" else "확인 필요"
+    else:
+        basis_txt = " · ".join(f"{k}: {v}" for k, v in basis.items()) or "사용자 직접 입력"
+        if via_map:
+            basis_txt += " · 품목코드: 단가표 대조표"
+        final_status = "확정" if price is not None else "단가 확인 필요"
+        if price_note:
+            issues.append(price_note)
+
+    return {
+        "원본 입력": raw.strip(),
+        "선택된 구분": division,
+        "AI 분석 품목": p.name,
+        "입력된 규격": entered,
+        "자동 보완된 규격": spec_str(auto_filled.get("두께"), auto_filled.get("폭"), auto_filled.get("길이"))
+        if auto_filled else "",
+        "내부 최종 규격": spec_str(ft, fw, fl) if not issues or status == "매칭" else "",
+        "수량": p.qty,
+        "수량 단위": p.unit or (str(prof["기본수량단위"]) if prof is not None else ""),
+        "규격 결정 근거": basis_txt,
+        "매칭 상태": final_status,
+        "품목코드": code,
+        "단가": price,
+        "메모": "; ".join(issues + notes),
+    }
+
+
+def _apply_container_conversion(res: dict, hw: pd.DataFrame | None) -> dict:
+    """철물 단가는 낱개(철물표의 기본 단위, 개/갑/롤 등) 기준이다.
+    박스·묶음·단으로 입력하면 비고의 입수(예: 박스/25개)로 낱개 수량으로 환산한다."""
+    unit = str(res.get("수량 단위") or "")
+    if unit not in ("박스", "묶음", "단") or hw is None or hw.empty:
+        return res
+    code = str(res.get("품목코드") or "")
+    rows = hw[hw["품목코드"] == code] if code else hw.iloc[0:0]
+    if rows.empty:
+        rows = hw[hw["품목"] == res.get("AI 분석 품목")]
+    if rows.empty:
+        return res  # 철물이 아님 (예: 루바 3단)
+    import hardware_prices as hp
+
+    pack = hp.pack_info(rows.iloc[0]["비고"])
+    memo = [res["메모"]] if res.get("메모") else []
+    if pack and pack[0] == unit and res.get("수량") is not None:
+        qty = res["수량"] * pack[1]
+        memo.append(f"{fmt(res['수량'])}{unit} → {fmt(qty)}{pack[2]} 환산 (단가는 {pack[2]}당)")
+        res.update({"수량": qty, "수량 단위": pack[2]})
+    else:
+        memo.append(f"'{unit}' 입수를 철물표 비고에서 찾지 못함 — 낱개 수량으로 직접 입력 필요")
+        res["매칭 상태"] = "확인 필요"
+        res["규격 결정 근거"] = "사용자 확인 필요"
+    res["메모"] = "; ".join(memo)
+    return res
+
+
+def analyze_line(raw: str, division: str, profiles: pd.DataFrame, code_df: pd.DataFrame,
+                 price_df: pd.DataFrame | None, rules: pd.DataFrame | None = None,
+                 hw: pd.DataFrame | None = None) -> dict:
+    return _apply_container_conversion(
+        _analyze_core(raw, division, profiles, code_df, price_df, rules, hw), hw)
+
+
+# ---------------------------------------------------------
+# 4. 품목코드 / 단가표 로더
+# ---------------------------------------------------------
+def load_code_db(file) -> pd.DataFrame:
+    """품목코드 엑셀 → [품목코드, 구분, _text].
+    구분은 시트명 또는 '구분'(분류) 열에서 읽고, 둘 다 없으면 공용('*')으로 취급한다."""
+    xl = pd.ExcelFile(file)
+    frames = []
+    for sh in xl.sheet_names:
+        df = xl.parse(sh, dtype=str).fillna("")
+        code_col = next((c for c in df.columns if "코드" in str(c)), None)
+        name_cols = [c for c in df.columns if any(k in str(c) for k in ("품목명", "품명", "규격"))]
+        if code_col is None or not name_cols:
+            continue
+        div_col = next((c for c in df.columns if str(c).strip() in ("구분", "분류")), None)
+        sheet_div = next((d for d in DIVISIONS if d in sh), None)
+        out = pd.DataFrame({
+            "품목코드": df[code_col].str.replace("\uf8f7", "0", regex=False).str.strip(),  # 사용자 확인: 깨진 문자=0
+            "_text": df[name_cols].agg(" ".join, axis=1).str.strip(),
+        })
+        if sheet_div:
+            out["구분"] = sheet_div
+        elif div_col:
+            out["구분"] = df[div_col].str.strip()
+        else:
+            out["구분"] = "*"  # 구분 정보가 없는 파일 = 구분 공용 코드 (구분은 단가 조회에만 사용)
+        frames.append(out[out["품목코드"] != ""])
+    if not frames:
+        raise ValueError("품목코드 파일에서 [품목코드 열 + 품목명 열]을 찾지 못했습니다.")
+    return pd.concat(frames, ignore_index=True)
+
+
+def load_code_map(path: str = "price_code_map.csv") -> pd.DataFrame | None:
+    """단가표 행 ↔ 품목코드 대조표 (item_type, name, remark, 품목코드). 없으면 None."""
+    try:
+        return pd.read_csv(path, dtype=str).fillna("")
+    except Exception:
+        return None
+
+
+def load_extra_codes(path: str = "extra_codes.csv") -> pd.DataFrame | None:
+    """코드 파일에 없는 품목을 직접 추가하는 목록. 열: 품목코드, 품목명, 구분(비우면 공용)."""
+    try:
+        d = pd.read_csv(path, dtype=str).fillna("")
+    except Exception:
+        return None
+    d = d[(d["품목코드"].str.strip() != "") & (d["품목명"].str.strip() != "")]
+    if d.empty:
+        return None
+    d = d.assign(_text=d["품목명"].str.strip(), 품목코드=d["품목코드"].str.strip(),
+                 구분=d["구분"].replace("", "*") if "구분" in d.columns else "*")
+    return d[["품목코드", "구분", "_text"]]
+
+
+def prepare_price_df(df_gs: pd.DataFrame, code_map: pd.DataFrame | None = None) -> pd.DataFrame:
+    """앱의 get_gs_data() 결과 → 구분/_text/_price/_type(/_code)."""
+    d = df_gs.copy()
+    d["구분"] = d["category"].astype(str).str.strip()
+    # 비고(일반/방수/방화, 탑집성, 중국산 등)도 품목을 가르는 정보라 검색 문구에 포함한다
+    d["_text"] = (d["item_type"].astype(str) + " " + d["name"].astype(str) + " "
+                  + d["remark"].astype(str)).str.replace(r"\s+", " ", regex=True).str.strip()
+
+    def to_price(v):
+        s = str(v).replace(",", "").replace("원", "").strip()
+        try:
+            v = int(float(s))
+            return v if v > 0 else None      # 0원 = 단가 미정 → 빈칸
+        except ValueError:
+            return None
+
+    d["_price"] = pd.Series([to_price(v) for v in d["price"]], index=d.index, dtype=object)
+    d["_type"] = d["item_type"].astype(str).str.strip()
+    cols = ["구분", "_text", "_price", "_type"]
+    if code_map is not None and not code_map.empty:
+        lut: dict = {}
+        hint: dict = {}
+        for _, r in code_map.iterrows():
+            k = (r["item_type"], r["name"], r["remark"])
+            lut.setdefault(k, []).append(r["품목코드"])
+            if "검색어" in code_map.columns and r["검색어"]:
+                hint[k] = r["검색어"]
+        keys = [(str(a).strip(), str(b).strip(), str(c).strip())
+                for a, b, c in zip(d["item_type"], d["name"], d["remark"])]
+        d["_code"] = ["|".join(dict.fromkeys(lut.get(k, []))) for k in keys]
+        d["_text"] = [(t + " " + hint[k]).strip() if k in hint else t for t, k in zip(d["_text"], keys)]
+        cols.append("_code")
+    return d[cols]
+
+
+# ---------------------------------------------------------
+# 5. 대량등록양식 출력
+# ---------------------------------------------------------
+def to_template_bytes(rows: pd.DataFrame) -> tuple[bytes, str]:
+    """rows: 품목코드, 수량, 단가 → 대량등록양식(.xls). xlwt 없으면 .xlsx."""
+    data = [
+        [LOCATION, r["품목코드"], "", "", "", "", r["수량"], "", "",
+         "" if (pd.isna(r["단가"]) or float(r["단가"]) <= 0) else int(r["단가"]), "", "", ""]
+        for _, r in rows.iterrows()
+    ]
+    try:
+        import xlwt
+
+        wb = xlwt.Workbook(encoding="utf-8")
+        ws = wb.add_sheet("대량등록양식")
+        for c, h in enumerate(TEMPLATE_COLS):
+            ws.write(0, c, h)
+        for r_i, row in enumerate(data, start=1):
+            for c, v in enumerate(row):
+                if v != "":
+                    ws.write(r_i, c, v)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue(), "xls"
+    except ImportError:
+        buf = io.BytesIO()
+        pd.DataFrame(data, columns=TEMPLATE_COLS).to_excel(buf, index=False, sheet_name="대량등록양식")
+        return buf.getvalue(), "xlsx"
+
+
+# ---------------------------------------------------------
+# 6. Streamlit 탭
+# ---------------------------------------------------------
+def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
+    import streamlit as st
+
+    st.subheader("📝 AI 품목 일괄등록 (품목거래일괄등록 양식 자동 작성)")
+
+    division = st.radio("① 구분 선택 (필수)", DIVISIONS, index=None, horizontal=True, key="bulk_div")
+    code_file = st.file_uploader("② 품목코드 엑셀 업로드", type=["xls", "xlsx"], key="bulk_code")
+    text = st.text_area(
+        "③ 품목 입력 (한 줄에 하나)", height=160, key="bulk_text",
+        placeholder="멀바우 계단재 30T 5개\n오꾸메 17.5 = 3장\n히노끼 루바(유절) 2400 = 3단",
+    )
+
+    # 규격 프로필 (Google Sheets 'spec_profiles' 탭이 있으면 사용, 없으면 기본 시드)
+    if "bulk_profiles" not in st.session_state:
+        prof = SEED_PROFILES.copy()
+        if conn is not None:
+            try:
+                loaded = conn.read(worksheet="spec_profiles", ttl=0)
+                if loaded is not None and not loaded.empty and set(PROFILE_COLS) <= set(loaded.columns):
+                    prof = loaded[PROFILE_COLS].copy()
+            except Exception:
+                pass
+        st.session_state["bulk_profiles"] = prof
+    with st.expander("⚙️ 규격 프로필 DB (관리자 승인 규격)"):
+        edited = st.data_editor(st.session_state["bulk_profiles"], num_rows="dynamic",
+                                use_container_width=True, key="bulk_prof_editor")
+        st.session_state["bulk_profiles"] = edited
+        if conn is not None and st.button("프로필을 Google Sheets 'spec_profiles' 탭에 저장"):
+            try:
+                conn.update(worksheet="spec_profiles", data=edited)
+                st.success("저장했습니다.")
+            except Exception as exc:
+                st.error(f"저장 실패 (시트에 spec_profiles 탭을 먼저 만들어 주세요): {exc}")
+
+    if "bulk_rules" not in st.session_state:
+        st.session_state["bulk_rules"] = SEED_RULES.copy()
+    with st.expander("🔁 승인된 규격 변환 규칙 (승인여부=Y 만 적용)"):
+        st.session_state["bulk_rules"] = st.data_editor(
+            st.session_state["bulk_rules"], num_rows="dynamic",
+            use_container_width=True, key="bulk_rules_editor")
+
+    ready = bool(division and code_file and text.strip())
+    if st.button("🔍 AI 품목 분석", type="primary", disabled=not ready):
+        try:
+            code_df = load_code_db(code_file)
+        except Exception as exc:
+            st.error(f"품목코드 파일을 읽지 못했습니다: {exc}")
+            return
+        extra = load_extra_codes()
+        if extra is not None:
+            code_df = pd.concat([code_df[~code_df["품목코드"].isin(extra["품목코드"])], extra], ignore_index=True)
+        price_df = (prepare_price_df(df_gs, load_code_map())
+                    if df_gs is not None and not df_gs.empty else None)
+        hw = None
+        if conn is not None:
+            import hardware_prices as hp
+
+            hw = hp.load_hardware(conn)
+            if not hw.empty:
+                c_rows, p_rows = hp.as_lookup_frames(hw, code_df)
+                code_df = pd.concat([code_df[~code_df["품목코드"].isin(c_rows["품목코드"])], c_rows],
+                                    ignore_index=True)
+                price_df = p_rows if price_df is None else pd.concat([price_df, p_rows], ignore_index=True)
+        lines = [x for x in text.splitlines() if x.strip()]
+        res = [analyze_line(x, division, st.session_state["bulk_profiles"], code_df, price_df,
+                                st.session_state["bulk_rules"], hw) for x in lines]
+        st.session_state["bulk_result"] = pd.DataFrame(res)
+
+    if "bulk_result" in st.session_state:
+        st.caption("철물 단가는 낱개(철물표의 기본 단위) 기준입니다. 박스·묶음 입력은 입수로 환산해 수량에 반영합니다.")
+        st.caption("‘확인 필요/미등록’ 행은 출력에서 제외됩니다. 단가가 없는 품목은 단가 칸을 비운 채 출력되며, 원하면 여기서 직접 입력할 수 있습니다.")
+        edited_res = st.data_editor(
+            st.session_state["bulk_result"], use_container_width=True, hide_index=True,
+            disabled=[c for c in st.session_state["bulk_result"].columns if c != "단가"],
+            key="bulk_result_editor",
+        )
+        ok = edited_res[
+            edited_res["매칭 상태"].isin(["확정", "단가 확인 필요"])
+            & edited_res["수량"].notna() & (edited_res["품목코드"] != "")
+        ]
+        blocked = len(edited_res) - len(ok)
+        st.write(f"출력 가능 {len(ok)}건 / 제외 {blocked}건")
+        if not ok.empty:
+            data, ext = to_template_bytes(ok)
+            st.download_button(f"📥 품목거래일괄등록.{ext} 다운로드", data,
+                               file_name=f"품목거래일괄등록.{ext}", type="primary")
