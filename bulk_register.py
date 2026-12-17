@@ -174,15 +174,24 @@ def _near(nums: list[float], v: float, approx: bool):
 
 
 def _seq_dist(text: str, seq: list[float], approx: bool):
+    """입력한 숫자들(예: 38*90, 20*2400)이 후보의 규격 숫자열 안에 순서대로 들어 있으면 거리를 돌려준다.
+    (길이·폭처럼 생략한 값은 후보에서 가져온다)"""
     best = None
     for m in re.finditer(rf"{NUM}(?:\s*[*xX×]\s*{NUM}){{1,2}}", text):
         nums = [float(x) for x in re.findall(NUM, m.group(0))]
-        if len(nums) != len(seq):
-            continue
-        diffs = [abs(a - b) for a, b in zip(nums, seq)]
-        if all(d == 0 for d in diffs) or (approx and all(d <= _tol(b) for d, b in zip(diffs, seq))):
-            d = sum(diffs)
-            best = d if best is None else min(best, d)
+        pos, total, ok = 0, 0.0, True
+        for v in seq:
+            found = None
+            for k in range(pos, len(nums)):
+                d = abs(nums[k] - v)
+                if d == 0 or (approx and d <= _tol(v)):
+                    found, pos, total = k, k + 1, total + d
+                    break
+            if found is None:
+                ok = False
+                break
+        if ok:
+            best = total if best is None else min(best, total)
     return best
 
 
@@ -458,6 +467,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         if re.search(r"[\ue000-\uf8ff]", code):
             issues.append("품목코드에 깨진 문자가 있어 자동 사용 불가 — 원본 코드 확인 필요")
         _, ct, cw, cl, _ = extract_spec(code_name)
+        typed_vals = [v for v in (ft, fw, fl) if v is not None]   # 사용자가 적었거나 프로필로 정해진 값
         # 프로필/입력으로 못 채운 규격은 DB의 유일 규격으로 보완 (우선순위 4)
         for key, cur, cv in (("두께", ft, ct), ("폭", fw, cw), ("길이", fl, cl)):
             if cur is None and cv is not None:
@@ -468,17 +478,15 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
                 else:
                     fl = cv
                 basis[key] = "내부 DB의 유일한 규격"
-        if approx_used or via_map:
+        new_spec = ((ct if ct is not None else ft), (cw if cw is not None else fw), (cl if cl is not None else fl))
+        if any(v not in (ct, cw, cl) for v in typed_vals):
             # 입력한 규격과 정확히 같은 품목이 없어 가장 가까운 코드 규격을 사용 (예: 14.5 → 15, 3*6 → 910×1820)
-            typed_spec = spec_str(ft, fw, fl)
-            new_spec = ((ct if ct is not None else ft), (cw if cw is not None else fw), (cl if cl is not None else fl))
             for key, old, cv in (("두께", ft, ct), ("폭", fw, cw), ("길이", fl, cl)):
                 if cv is not None and old is not None and old != cv:
                     basis[key] = "근사 규격(가장 가까운 코드)"
-            ft, fw, fl = new_spec
-            if spec_str(ft, fw, fl) != typed_spec:
-                issues_note = f"입력 {typed_spec} → 코드 규격 {spec_str(ft, fw, fl)}로 근사 적용"
-                notes.append(issues_note)
+            if new_spec != (ft, fw, fl):
+                notes.append(f"입력 {'×'.join(fmt(v) for v in typed_vals)} → 코드 규격 {spec_str(*new_spec)}로 근사 적용")
+        ft, fw, fl = new_spec      # 최종 규격은 항상 코드(승인된 DB) 규격
         status = "매칭"
 
     if p.qty is None:
