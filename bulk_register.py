@@ -33,6 +33,7 @@ PROFILE_COLS = [
 SEED_PROFILES = pd.DataFrame(
     [
         ["계단재", "계단재;계단판재", "*", None, 300, 3600, "mm", "두께;길이", "30;38", "개", "Y", "Y", "부속;대봉;소봉;반봉;홈;핸드레일"],
+        ["석고보드", "석고", "*", 9.5, 900, 1800, "mm", "두께", "", "장", "Y", "Y", "방수;방화;방균;차음"],
         ["합판류(4x8)", "합판;오꾸메;MDF;집성목;집성판재;MLH;콤비;알비자;낙엽송;태고;오징어;코아;자작;OSB", "*", None, 1220, 2440, "mm", "두께", "", "장", "Y", "Y", ""],
     ],
     columns=PROFILE_COLS,
@@ -45,10 +46,16 @@ SEED_RULES = pd.DataFrame(
         ["오꾸메", 17.5, 18, "", "", "", "Y", "입력 17.5T → 품목코드 DB의 18T"],
         ["MDF", None, None, "고밀도", "", "", "Y", "표시 없으면 일반 MDF (고밀도는 '고밀도'라고 적었을 때만)"],
         ["MDF", None, None, "!(국산)", "", "", "Y", "고밀도(국산)은 사용 안 함"],
+        ["MDF", None, None, "LPM;오버레이", "", "", "Y", "일반 MDF가 기본 (LPM 코팅·오버레이는 적었을 때만)"],
         ["멀바우", None, None, "", "계단재", "계단판재", "Y", "멀바우는 DB에 '계단판재'로 등록됨"],
         ["", None, None, "", "계단재", "계단판재", "Y", "계단재 ↔ 계단판재 (전체 적용)"],
         ["", None, None, "", "집성목", "집성판재", "Y", "집성목 ↔ 집성판재 (전체 적용)"],
-        ["석고", None, None, "!크라우프;!KCC", "", "", "Y", "석고보드는 모두 (자이) 기준"],
+        ["석고", None, None, "!석고본드;크라우프;KCC;방수석고;방화석고;방균석고;차음석고", "", "", "Y",
+         "그냥 '석고'는 석고보드(자이). 크라우프 등은 (크라우프)처럼 적었을 때만"],
+        ["코아", None, None, "파인", "", "", "Y", "코아(라왕)=코아합판(라왕), 파인/라왕은 적었을 때만"],
+        ["투바이", None, None, "(A급)", "S급", "A급", "Y", "소송투바이 기본은 일반, (S급)은 코드의 (A급)"],
+        ["이보드", None, None, "도장용", "", "", "Y", "이보드는 단 포장이 기본, 도장용은 적었을 때만"],
+        ["글라스울", None, None, "", "글라스울", "그라스울", "Y", "글라스울=그라스울"],
         ["고무나무", None, None, "!(사이드);!중국산", "", "", "Y", "고무나무는 항상 (탑)"],
         ["각재", None, None, "!솔리드", "", "", "Y", "라왕 각재는 항상 집성"],
         ["방부목", None, None, "크로바", "", "", "Y", "방부목은 일반 (크로바는 적었을 때만)"],
@@ -102,7 +109,7 @@ def extract_spec(text: str):
             w, l = float(m.group(1)), float(m.group(2))
         s = s[: m.start()] + " " + s[m.end():]
 
-    m = re.search(rf"(?<![\d.])({NUM})\s*[Tt](?![A-Za-z])", s)
+    m = re.search(rf"(?<![\d.])({NUM})\s*[Tt티](?![A-Za-z가-힣])", s)
     if m:
         t = float(m.group(1))
         s = s[: m.start()] + " " + s[m.end():]
@@ -120,10 +127,53 @@ def extract_spec(text: str):
     return name, t, w, l, amb
 
 
+# ---------------------------------------------------------
+# 입력 전처리: 괄호 메모 제거, 머리글(오크) + 숫자줄(18= 8) 합치기
+# ---------------------------------------------------------
+IGNORE_NOTES_DEFAULT = "한국목재,은딱지"
+HEADER_WOODS = ("오크", "애쉬", "멀바우", "라왕", "미송", "히노끼", "아카시아", "고무나무", "삼나무")
+
+
+def clean_notes(line: str, ignore_words: list[str]) -> str:
+    """거래처·별칭·수량 보조 설명 같은 괄호 메모를 지운다. (무절)·(S급)·(크라우프)처럼 품목을 가르는 괄호는 남긴다."""
+    def repl(m):
+        c = m.group(1).strip()
+        if any(w and w in c for w in ignore_words):
+            return " "
+        if re.fullmatch(rf"\d+\s*(단|자|척|개|장|롤|박스|묶음)", c) or c.endswith("제품"):
+            return " "
+        return m.group(0)
+    return re.sub(r"\s+", " ", re.sub(r"\(([^)]*)\)", repl, line)).strip()
+
+
+def preprocess_lines(text: str, ignore_notes: str = IGNORE_NOTES_DEFAULT) -> list[str]:
+    """붙여 넣은 글을 한 줄에 하나의 품목 문장으로 바꾼다.
+    - '오크' 처럼 숫자 없는 줄은 머리글: 뒤따르는 '18= 8' 줄은 '오크 집성목 18T = 8'이 된다 (빈 줄에서 머리글 끝).
+    """
+    words = [w.strip() for w in re.split(r"[,;]", ignore_notes) if w.strip()]
+    out: list[str] = []
+    header = None
+    for raw in text.splitlines():
+        line = clean_notes(raw.strip(), words)
+        if not line:
+            header = None
+            continue
+        m = re.fullmatch(rf"({NUM})\s*[Tt티]?\s*[=＝:\-]\s*({NUM})\s*{UNIT}?", line)
+        if m and header:
+            base = f"{header} 집성목" if header in HEADER_WOODS else header
+            out.append(f"{base} {m.group(1)}T = {m.group(2)}{m.group(3) or ''}")
+        elif not re.search(r"\d", line):
+            header = line
+        else:
+            out.append(line)
+    return out
+
+
 def parse_line(raw: str) -> Parsed:
     s = raw.strip()
     p = Parsed(raw=raw)
-    m = re.search(rf"[=＝]\s*({NUM})\s*{UNIT}?\s*$", s) or re.search(rf"\s({NUM})\s*{UNIT}\s*$", s)
+    m = (re.search(rf"[=＝]\s*({NUM})\s*{UNIT}?\s*$", s) or re.search(rf"\s({NUM})\s*{UNIT}\s*$", s)
+         or re.search(rf"-\s*({NUM})\s*{UNIT}\s*$", s))
     left = s
     if m:
         p.qty = float(m.group(1))
@@ -394,6 +444,12 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     t_input = t  # 변환 전 두께: 단가표는 판매 기준 규격(예: 17.5T)으로 되어 있을 수 있다
     excl: list[str] = []
     excl_always: list[str] = []
+    alias: dict[str, str] = {}
+    for _, r in rules.iterrows():
+        if (str(r["승인여부"]).strip().upper() == "Y" and _kw(r) in p.name.lower()
+                and str(r["별칭입력"]).strip() not in ("", "nan")):
+            alias[str(r["별칭입력"]).strip()] = str(r["별칭변환"]).strip()
+    eff_name = re.sub(r"\s+", "", p.name + " " + " ".join(v for k, v in alias.items() if k in p.name))
     for _, r in rules.iterrows():
         if str(r["승인여부"]).strip().upper() != "Y" or _kw(r) not in p.name.lower():
             continue
@@ -404,7 +460,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
             always = tok.startswith("!")
             tok = tok.lstrip("!")
             core = re.sub(r"\s+", "", tok.strip("()[]/ "))
-            if always or core not in re.sub(r"\s+", "", p.name):
+            if always or core not in eff_name:
                 excl.append(tok)
                 if always:
                     excl_always.append(tok)
@@ -412,12 +468,6 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         if ti is not None and to is not None and t == ti:
             t = to
             basis["두께"] = "승인된 규격 변환 규칙"
-
-    alias: dict[str, str] = {}
-    for _, r in rules.iterrows():
-        if (str(r["승인여부"]).strip().upper() == "Y" and _kw(r) in p.name.lower()
-                and str(r["별칭입력"]).strip() not in ("", "nan")):
-            alias[str(r["별칭입력"]).strip()] = str(r["별칭변환"]).strip()
 
     user_dims = {"두께": t, "폭": w, "길이": l}
     typed_all = all(v is not None for v in (t, w, l))
@@ -444,8 +494,8 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     # 품목코드 후보 (선택한 구분 안에서만)
     code, code_name = "", ""
     status = "확인 필요"
-    tokens = p.name.split()
-    tokens_alt = [[tk, alias[tk]] if tk in alias else tk for tk in tokens]
+    tokens = re.findall(r"\([^)]*\)|[^\s()]+", p.name)
+    tokens_alt = [[tk, a] if (a := alias.get(tk) or alias.get(tk.strip("()[]"))) else tk for tk in tokens]
     pool = code_df if force_code else code_df[code_df["구분"].isin([division, "*"])]
     hard = [x for x in (t, w, l) if x is not None]
     soft = [x for x in (auto_filled.get("두께"), auto_filled.get("폭"), auto_filled.get("길이")) if x is not None]
@@ -803,6 +853,11 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
             st.session_state["bulk_rules"], num_rows="dynamic",
             use_container_width=True, key="bulk_rules_editor")
 
+    with st.expander("📝 입력 메모 규칙"):
+        st.text_input("무시할 괄호 메모 (쉼표로 구분)", value=IGNORE_NOTES_DEFAULT, key="bulk_ignore",
+                      help="예: (한국목재), (은딱지 제품)처럼 품목이 아닌 설명. (10단), (8자)처럼 숫자+단위 메모는 자동으로 무시합니다.")
+        st.caption("‘오크’처럼 숫자 없는 줄 아래의 ‘18= 8’은 ‘오크 집성목 18T = 8’로 읽습니다. 빈 줄에서 끝납니다.")
+
     ready = bool(division and code_file and text.strip())
     if st.button("🔍 AI 품목 분석", type="primary", disabled=not ready):
         try:
@@ -832,7 +887,7 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
                 code_df = pd.concat([code_df[~code_df["품목코드"].isin(c_rows["품목코드"])], c_rows],
                                     ignore_index=True)
                 price_df = p_rows if price_df is None else pd.concat([price_df, p_rows], ignore_index=True)
-        lines = [x for x in text.splitlines() if x.strip()]
+        lines = preprocess_lines(text, st.session_state.get("bulk_ignore", IGNORE_NOTES_DEFAULT))
         profs, rules_ = st.session_state["bulk_profiles"], st.session_state["bulk_rules"]
         st.session_state["bulk_ctx"] = dict(division=division, code_df=code_df, price_df=price_df, hw=hw,
                                             profiles=profs, rules=rules_)
