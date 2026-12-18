@@ -176,11 +176,11 @@ def as_lookup_frames(hw: pd.DataFrame, code_df: pd.DataFrame | None):
         code = str(r["품목코드"]).strip()
         text = r["품목"] + (f" | {names[code]}" if code in names else "")
         for d in RATES:
-            prow.append({"구분": d, "_text": text, "_price": sell_price(r["매입가"], d)})
+            prow.append({"구분": d, "_text": text, "_price": sell_price(r["매입가"], d), "_type": "", "_code": code})
         if code:
             crow.append({"품목코드": code, "구분": "*", "_text": text})
     return (pd.DataFrame(crow, columns=["품목코드", "구분", "_text"]),
-            pd.DataFrame(prow, columns=["구분", "_text", "_price"]))
+            pd.DataFrame(prow, columns=["구분", "_text", "_price", "_type", "_code"]))
 
 
 def suggest_codes(item: str, code_df: pd.DataFrame, n: int = 8):

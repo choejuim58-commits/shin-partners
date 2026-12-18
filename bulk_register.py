@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import difflib
 import io
 import re
 from dataclasses import dataclass, field
@@ -276,6 +277,37 @@ def _price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all, ap
     return []
 
 
+def _plain(x: str) -> str:
+    return re.sub(r"[\s()\[\]]+", "", str(x)).lower()
+
+
+def suggest_similar(pool: pd.DataFrame, name: str, n: int = 8) -> list[tuple[str, str]]:
+    """이름이 비슷한 코드 후보(숫자 제외). 자동 확정에는 쓰지 않고 사용자가 고를 때만 쓴다."""
+    key = _plain(re.sub(NUM, "", name))
+    if not key:
+        return []
+    sc = []
+    for i, t in pool["_text"].items():
+        tt = _plain(re.sub(NUM, "", str(t)))
+        r = difflib.SequenceMatcher(None, key, tt).ratio() + (0.2 if key[:2] in tt else 0)
+        sc.append((r, i))
+    sc.sort(reverse=True)
+    return [(str(pool.loc[i, "품목코드"]), str(pool.loc[i, "_text"])) for r, i in sc[:n] if r >= 0.35]
+
+
+def search_codes(code_df: pd.DataFrame, kw: str, division: str, limit: int = 30) -> list[tuple[str, str]]:
+    toks = [_plain(x) for x in kw.split() if x.strip()]
+    pool = code_df[code_df["구분"].isin([division, "*"])]
+    out = []
+    for c, t in zip(pool["품목코드"], pool["_text"]):
+        pt = _plain(t)
+        if toks and all(tk in pt for tk in toks):
+            out.append((str(c), str(t)))
+        if len(out) >= limit:
+            break
+    return out
+
+
 def spec_str(t, w, l) -> str:
     parts = [fmt(x) for x in (t, w, l)]
     return "×".join(p for p in parts if p)
@@ -286,7 +318,8 @@ def spec_str(t, w, l) -> str:
 # ---------------------------------------------------------
 def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
                  code_df: pd.DataFrame, price_df: pd.DataFrame | None,
-                 rules: pd.DataFrame | None = None, hw: pd.DataFrame | None = None) -> dict:
+                 rules: pd.DataFrame | None = None, hw: pd.DataFrame | None = None,
+                 force_code: str = "") -> dict:
     rules = SEED_RULES.iloc[0:0] if rules is None else rules
     code_df = code_df.reset_index(drop=True)
     price_df = None if price_df is None else price_df.reset_index(drop=True)
@@ -294,7 +327,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
 
     # 철물: 철물 단가표의 품목명과 정확히(또는 유일하게 포함) 일치하면 그 품목으로 확정
     hw_part: list[int] = []
-    if hw is not None and not hw.empty:
+    if hw is not None and not hw.empty and not force_code:
         import hardware_prices as hp
 
         exact, hw_part = hp.hw_lookup(p.left, hw)
@@ -314,6 +347,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
                 "규격 결정 근거": "철물 단가표 품목명 일치" if not issues else "사용자 확인 필요",
                 "매칭 상태": "확정" if not issues else "확인 필요",
                 "품목코드": code, "단가": price, "메모": "; ".join(issues),
+                "코드 품목명": r["품목"], "후보": [(code, r["품목"])] if code else [],
             }
         if len(exact) > 1:
             names = " / ".join(hw.loc[i, "품목"] for i in exact[:4])
@@ -323,6 +357,8 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
                 "수량": p.qty, "수량 단위": p.unit, "규격 결정 근거": "사용자 확인 필요",
                 "매칭 상태": "확인 필요", "품목코드": "", "단가": None,
                 "메모": f"같은 이름의 철물 품목이 여러 건: {names}",
+                "코드 품목명": "",
+                "후보": [(str(hw.loc[i, "품목코드"]), hw.loc[i, "품목"]) for i in exact if str(hw.loc[i, "품목코드"]).strip()],
             }
     issues: list[str] = []
     notes: list[str] = []      # 확인 필요는 아니지만 알려줄 내용
@@ -410,7 +446,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     status = "확인 필요"
     tokens = p.name.split()
     tokens_alt = [[tk, alias[tk]] if tk in alias else tk for tk in tokens]
-    pool = code_df[code_df["구분"].isin([division, "*"])]
+    pool = code_df if force_code else code_df[code_df["구분"].isin([division, "*"])]
     hard = [x for x in (t, w, l) if x is not None]
     soft = [x for x in (auto_filled.get("두께"), auto_filled.get("폭"), auto_filled.get("길이")) if x is not None]
     # ① 단가표↔품목코드 대조표(기준)에서 먼저 찾는다
@@ -447,23 +483,35 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
                 approx_used = approx
                 break
 
-    if not tokens:
+    cand_list: list[tuple[str, str]] = []
+    forced = False
+    if force_code:     # 사용자가 후보에서 직접 고른 품목
+        hit = [i for i in pool.index if str(pool.loc[i, "품목코드"]) == force_code]
+        if hit:
+            cands, cond_hidden, via_map, approx_used, forced = hit[:1], [], False, False, True
+            issues[:] = []
+
+    if not tokens and not forced:
         issues.append("품목명을 찾지 못함")
     elif not cands and cond_hidden:
+        cand_list = [(str(pool.loc[i, "품목코드"]), str(pool.loc[i, "_text"])) for i in cond_hidden[:30]]
         shown = " / ".join(f"{pool.loc[i, '품목코드']}({pool.loc[i, '_text']})" for i in cond_hidden[:4])
         issues.append(f"기본 품목이 없고 변형 품목만 있음 — 직접 선택 필요: {shown}")
     elif not cands:
         status = "미등록"
+        cand_list = suggest_similar(pool, p.name)
         other = code_df[~code_df["구분"].isin([division, "*"])]
         oc = find_candidates(other, tokens_alt, hard, soft)
         hint = f" (참고: 다른 구분에 유사 품목 {len(oc)}건 — 자동 매칭 안 함)" if oc else ""
         issues.append(f"'{division}' 품목코드에 없음{hint}")
     elif len(cands) > 1:
+        cand_list = [(str(pool.loc[i, "품목코드"]), str(pool.loc[i, "_text"])) for i in cands[:30]]
         shown = " / ".join(f"{pool.loc[i, '품목코드']}({pool.loc[i, '_text']})" for i in cands[:4])
         issues.append(f"후보 {len(cands)}건 — 직접 선택 필요: {shown}")
     else:
         row = pool.loc[cands[0]]
         code, code_name = str(row["품목코드"]), str(row["_text"])
+        cand_list = [(code, code_name)]
         if re.search(r"[\ue000-\uf8ff]", code):
             issues.append("품목코드에 깨진 문자가 있어 자동 사용 불가 — 원본 코드 확인 필요")
         _, ct, cw, cl, _ = extract_spec(code_name)
@@ -528,6 +576,8 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         basis_txt = " · ".join(f"{k}: {v}" for k, v in basis.items()) or "사용자 직접 입력"
         if via_map:
             basis_txt += " · 품목코드: 단가표 대조표"
+        if forced:
+            basis_txt += " · 품목: 사용자 선택"
         final_status = "확정" if price is not None else "단가 확인 필요"
         if price_note:
             issues.append(price_note)
@@ -547,6 +597,8 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         "품목코드": code,
         "단가": price,
         "메모": "; ".join(issues + notes),
+        "코드 품목명": code_name,
+        "후보": cand_list,
     }
 
 
@@ -580,9 +632,12 @@ def _apply_container_conversion(res: dict, hw: pd.DataFrame | None) -> dict:
 
 def analyze_line(raw: str, division: str, profiles: pd.DataFrame, code_df: pd.DataFrame,
                  price_df: pd.DataFrame | None, rules: pd.DataFrame | None = None,
-                 hw: pd.DataFrame | None = None) -> dict:
-    return _apply_container_conversion(
-        _analyze_core(raw, division, profiles, code_df, price_df, rules, hw), hw)
+                 hw: pd.DataFrame | None = None, force_code: str = "") -> dict:
+    res = _apply_container_conversion(
+        _analyze_core(raw, division, profiles, code_df, price_df, rules, hw, force_code), hw)
+    res.setdefault("코드 품목명", "")
+    res.setdefault("후보", [])
+    return res
 
 
 # ---------------------------------------------------------
@@ -611,7 +666,7 @@ def load_code_db(file) -> pd.DataFrame:
             out["구분"] = df[div_col].str.strip()
         else:
             out["구분"] = "*"  # 구분 정보가 없는 파일 = 구분 공용 코드 (구분은 단가 조회에만 사용)
-        frames.append(out[out["품목코드"] != ""])
+        frames.append(out[(out["품목코드"] != "") & (out["_text"] != "")])
     if not frames:
         raise ValueError("품목코드 파일에서 [품목코드 열 + 품목명 열]을 찾지 못했습니다.")
     return pd.concat(frames, ignore_index=True)
@@ -755,6 +810,13 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
         except Exception as exc:
             st.error(f"품목코드 파일을 읽지 못했습니다: {exc}")
             return
+        if len(code_df) < 50:
+            st.error(
+                f"② 파일에서 품목이 {len(code_df)}건만 읽혔습니다. 품목코드 목록 파일이 아닌 것 같습니다 "
+                "(품목거래일괄등록 양식이 아니라 ‘품목_및_품목코드_정리.xlsx’ 같은 품목명·품목코드 목록을 올려 주세요)."
+            )
+            return
+        st.caption(f"품목코드 {len(code_df):,}건을 읽었습니다.")
         extra = load_extra_codes()
         if extra is not None:
             code_df = pd.concat([code_df[~code_df["품목코드"].isin(extra["품목코드"])], extra], ignore_index=True)
@@ -771,25 +833,126 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
                                     ignore_index=True)
                 price_df = p_rows if price_df is None else pd.concat([price_df, p_rows], ignore_index=True)
         lines = [x for x in text.splitlines() if x.strip()]
-        res = [analyze_line(x, division, st.session_state["bulk_profiles"], code_df, price_df,
-                                st.session_state["bulk_rules"], hw) for x in lines]
-        st.session_state["bulk_result"] = pd.DataFrame(res)
+        profs, rules_ = st.session_state["bulk_profiles"], st.session_state["bulk_rules"]
+        st.session_state["bulk_ctx"] = dict(division=division, code_df=code_df, price_df=price_df, hw=hw,
+                                            profiles=profs, rules=rules_)
+        st.session_state["bulk_rows"] = [analyze_line(x, division, profs, code_df, price_df, rules_, hw)
+                                         for x in lines]
+        st.session_state["bulk_ver"] = st.session_state.get("bulk_ver", 0) + 1
 
-    if "bulk_result" in st.session_state:
-        st.caption("철물 단가는 낱개(철물표의 기본 단위) 기준입니다. 박스·묶음 입력은 입수로 환산해 수량에 반영합니다.")
-        st.caption("‘확인 필요/미등록’ 행은 출력에서 제외됩니다. 단가가 없는 품목은 단가 칸을 비운 채 출력되며, 원하면 여기서 직접 입력할 수 있습니다.")
-        edited_res = st.data_editor(
-            st.session_state["bulk_result"], use_container_width=True, hide_index=True,
-            disabled=[c for c in st.session_state["bulk_result"].columns if c != "단가"],
-            key="bulk_result_editor",
-        )
-        ok = edited_res[
-            edited_res["매칭 상태"].isin(["확정", "단가 확인 필요"])
-            & edited_res["수량"].notna() & (edited_res["품목코드"] != "")
-        ]
-        blocked = len(edited_res) - len(ok)
-        st.write(f"출력 가능 {len(ok)}건 / 제외 {blocked}건")
-        if not ok.empty:
-            data, ext = to_template_bytes(ok)
-            st.download_button(f"📥 품목거래일괄등록.{ext} 다운로드", data,
-                               file_name=f"품목거래일괄등록.{ext}", type="primary")
+    if st.session_state.get("bulk_rows"):
+        _render_bulk_result(st, st.session_state["bulk_rows"])
+
+
+# ---------------------------------------------------------
+# 7. 결과 표 (간단 보기 + 후보 선택)
+# ---------------------------------------------------------
+def _price_of(r: dict):
+    v = r.get("단가")
+    return None if v is None or pd.isna(v) or float(v) <= 0 else int(v)
+
+
+def status_label(r: dict) -> str:
+    if r.get("매칭 상태") in ("확정", "단가 확인 필요") and r.get("품목코드") and r.get("수량") is not None \
+            and not pd.isna(r.get("수량")):
+        return "🟢 확정" if _price_of(r) is not None else "🟢 확정 (단가 없음)"
+    return "🔴 미등록" if r.get("매칭 상태") == "미등록" else "🔴 확인 필요"
+
+
+def expected_item(r: dict) -> str:
+    if status_label(r).startswith("🟢"):
+        return f"{r['품목코드']} · {r.get('코드 품목명') or r.get('AI 분석 품목')}"
+    c = r.get("후보") or []
+    if not c:
+        return "후보 없음 — 검색해서 선택"
+    return f"▶ {c[0][0]} · {c[0][1]}" + (f"  외 {len(c) - 1}건" if len(c) > 1 else "")
+
+
+def build_view(rows: list[dict]) -> pd.DataFrame:
+    recs = []
+    for r in rows:
+        green = status_label(r).startswith("🟢")
+        p = _price_of(r)
+        recs.append({
+            "선택된 구분": r["선택된 구분"],
+            "물품": r["AI 분석 품목"],
+            "확정된 규격": r["내부 최종 규격"] if green else "",
+            "수량": r["수량"],
+            "매칭상태": status_label(r),
+            "단가": float(p) if p is not None else None,
+            "예상 품목": expected_item(r),
+            "후보 보기": False,
+        })
+    df = pd.DataFrame(recs)
+    df["단가"] = df["단가"].astype(float)
+    df["수량"] = pd.to_numeric(df["수량"], errors="coerce")
+    return df
+
+
+def _render_bulk_result(st, rows: list[dict]) -> None:
+    ctx = st.session_state["bulk_ctx"]
+    ver = st.session_state.get("bulk_ver", 0)
+    st.caption("🟢 확정(단가 없음 포함)은 출력되고, 🔴는 출력되지 않습니다. 🔴 줄은 맨 오른쪽 ‘후보 보기’를 체크하면 "
+               "아래에 후보가 나오고, 고르면 바로 반영됩니다. 단가는 직접 고칠 수 있고 비워 두면 빈칸으로 출력됩니다.")
+    view = build_view(rows)
+    edited = st.data_editor(
+        view, hide_index=True, use_container_width=True, key=f"bulk_editor_{ver}",
+        disabled=[c for c in view.columns if c not in ("단가", "후보 보기")],
+        column_config={
+            "수량": st.column_config.NumberColumn("수량", format="%g"),
+            "단가": st.column_config.NumberColumn("단가 (수정 가능)", min_value=0, step=10, format="%d"),
+            "후보 보기": st.column_config.CheckboxColumn("후보 보기", help="체크하면 아래에 후보 품목이 나옵니다"),
+        },
+    )
+
+    # 단가 수정 반영
+    changed = False
+    for i, r in enumerate(rows):
+        v = edited["단가"].iloc[i]
+        v = None if pd.isna(v) or float(v) <= 0 else int(v)
+        if v != _price_of(r):
+            r["단가"] = v
+            changed = True
+    if changed:
+        st.rerun()
+
+    # 후보 선택
+    picked = [i for i, v in enumerate(edited["후보 보기"]) if v]
+    if picked:
+        i = picked[0]
+        r = rows[i]
+        st.markdown(f"##### 🔎 후보 품목 — {r['원본 입력']}")
+        if r.get("메모"):
+            st.caption(r["메모"])
+        cands = list(r.get("후보") or [])
+        kw = st.text_input("목록에 없으면 품목코드 목록에서 검색", key=f"bulk_kw_{ver}_{i}", placeholder="예: 방부목 38*90")
+        if kw.strip():
+            cands = search_codes(ctx["code_df"], kw, ctx["division"])
+        if not cands:
+            st.info("보여줄 후보가 없습니다. 위 검색칸에 품목명을 입력해 보세요.")
+        else:
+            labels = [f"{c} · {n}" for c, n in cands]
+            pick = st.radio("품목 선택", labels, index=None, key=f"bulk_pick_{ver}_{i}")
+            if pick and st.button("✅ 이 품목으로 확정", type="primary", key=f"bulk_ok_{ver}_{i}"):
+                code = pick.split(" · ", 1)[0]
+                new = analyze_line(r["원본 입력"], ctx["division"], ctx["profiles"], ctx["code_df"],
+                                   ctx["price_df"], ctx["rules"], ctx["hw"], force_code=code)
+                if _price_of(new) is None and _price_of(r) is not None:
+                    new["단가"] = r["단가"]          # 직접 입력한 단가는 유지
+                rows[i] = new
+                st.session_state["bulk_ver"] = ver + 1
+                st.rerun()
+        if len(picked) > 1:
+            st.caption("여러 줄을 체크하면 첫 번째 줄만 표시됩니다.")
+
+    # 출력
+    df = pd.DataFrame(rows)
+    ok_idx = [i for i, r in enumerate(rows) if status_label(r).startswith("🟢")]
+    ok = df.iloc[ok_idx]
+    st.write(f"출력 가능 {len(ok)}건 / 제외 {len(df) - len(ok)}건")
+    if not ok.empty:
+        data, ext = to_template_bytes(ok)
+        st.download_button(f"📥 품목거래일괄등록.{ext} 다운로드", data,
+                           file_name=f"품목거래일괄등록.{ext}", type="primary")
+    with st.expander("상세 보기 (근거·메모·품목코드)"):
+        st.dataframe(df.drop(columns=["후보"], errors="ignore"), hide_index=True, use_container_width=True)
