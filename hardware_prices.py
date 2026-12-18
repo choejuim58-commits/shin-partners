@@ -92,6 +92,73 @@ def load_hardware(conn) -> pd.DataFrame:
         return pd.DataFrame(columns=HW_COLS)
 
 
+SEED_FILE = "hardware_seed.csv"      # 기본 철물 단가표 (Google Sheet 'hardware' 탭이 비어 있을 때 사용)
+MAP_FILE = "hw_code_map.csv"         # 철물 품목 ↔ 품목코드 연결표
+
+
+def load_seed(path: str = SEED_FILE) -> pd.DataFrame:
+    try:
+        return _decode(pd.read_csv(path, dtype=str))
+    except Exception:
+        return pd.DataFrame(columns=HW_COLS)
+
+
+def load_code_map(path: str = MAP_FILE) -> dict:
+    try:
+        d = pd.read_csv(path, dtype=str).fillna("")
+        return {str(a).strip(): str(b).strip() for a, b in zip(d["품목"], d["품목코드"]) if str(b).strip()}
+    except Exception:
+        return {}
+
+
+def load_candidates(path: str = MAP_FILE) -> dict:
+    """코드가 연결되지 않은 철물의 참고 후보 코드 (연결표의 '후보코드' 열, '|'로 구분)."""
+    try:
+        d = pd.read_csv(path, dtype=str).fillna("")
+        if "후보코드" not in d.columns:
+            return {}
+        return {str(a).strip(): [c for c in str(b).split("|") if c.strip()]
+                for a, b in zip(d["품목"], d["후보코드"]) if str(b).strip()}
+    except Exception:
+        return {}
+
+
+def save_mapping(conn, item: str, code: str) -> str:
+    """일괄등록 화면에서 고른 철물 품목코드를 시트 'hardware' 탭에 저장한다(다음부터 자동 연결)."""
+    if conn is None:
+        return "시트 연결이 없어 이번 주문에만 적용했습니다."
+    hw_all, _ = load_hardware_any(conn)
+    if hw_all.empty or item not in set(hw_all["품목"]):
+        return "철물 단가표에서 품목을 찾지 못해 저장하지 않았습니다."
+    other = hw_all[(hw_all["품목코드"] == code) & (hw_all["품목"] != item)]
+    if not other.empty:
+        return f"이 코드는 이미 '{other.iloc[0]['품목']}'에 연결되어 있어 저장하지 않았습니다(이번 주문에는 적용)."
+    hw_all = hw_all.copy()
+    hw_all.loc[hw_all["품목"] == item, "품목코드"] = code
+    try:
+        save_hardware(conn, hw_all)
+    except Exception as exc:
+        return f"시트 저장 실패(이번 주문에는 적용): {exc}"
+    return "철물 품목코드 연결을 저장했습니다. 다음부터 자동으로 연결됩니다."
+
+
+def load_hardware_any(conn) -> tuple[pd.DataFrame, str]:
+    """시트 → (비어 있으면) 기본 파일 순서로 읽고, 비어 있는 품목코드는 연결표로 채운다."""
+    hw = load_hardware(conn) if conn is not None else pd.DataFrame(columns=HW_COLS)
+    src = "Google Sheet 'hardware' 탭"
+    if hw.empty:
+        hw = load_seed()
+        src = "기본 철물 단가표(hardware_seed.csv)"
+    if hw.empty:
+        return hw, "없음"
+    m = load_code_map()
+    if m:
+        hw = hw.copy()
+        empty = hw["품목코드"].astype(str).str.strip() == ""
+        hw.loc[empty, "품목코드"] = hw.loc[empty, "품목"].map(lambda x: m.get(str(x).strip(), ""))
+    return hw.reset_index(drop=True), src
+
+
 def save_hardware(conn, df: pd.DataFrame, changes: pd.DataFrame | None = None) -> None:
     if df.empty:
         raise ValueError("빈 단가표는 저장하지 않습니다.")
@@ -203,10 +270,13 @@ def render_hardware_tab(conn) -> None:
     )
 
     if "hw_df" not in st.session_state:
-        st.session_state["hw_df"] = load_hardware(conn)
+        st.session_state["hw_df"], st.session_state["hw_src"] = load_hardware_any(conn)
     if st.button("🔄 시트에서 다시 불러오기"):
-        st.session_state["hw_df"] = load_hardware(conn)
+        st.session_state["hw_df"], st.session_state["hw_src"] = load_hardware_any(conn)
         st.rerun()
+    st.caption(f"현재 사용 중: {st.session_state.get('hw_src', '')} · 품목코드 연결 "
+               f"{(st.session_state['hw_df']['품목코드'].astype(str).str.strip() != '').sum()}건 / "
+               f"{len(st.session_state['hw_df'])}건")
     hw = st.session_state["hw_df"]
     if hw.empty:
         st.info("등록된 철물 단가가 없습니다. ‘② 월 단가표 업로드’에서 엑셀을 올려 처음 등록하세요. "

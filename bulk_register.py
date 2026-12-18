@@ -53,6 +53,7 @@ SEED_RULES = pd.DataFrame(
         ["석고", None, None, "!석고본드;크라우프;KCC;방수석고;방화석고;방균석고;차음석고", "", "", "Y",
          "그냥 '석고'는 석고보드(자이). 크라우프 등은 (크라우프)처럼 적었을 때만"],
         ["코아", None, None, "파인", "", "", "Y", "코아(라왕)=코아합판(라왕), 파인/라왕은 적었을 때만"],
+        ["실리콘", None, None, "반투명;바이오;우레탄;마스터씰", "", "", "Y", "실리콘: 반투명·바이오·우레탄은 적었을 때만"],
         ["투바이", None, None, "(A급)", "S급", "A급", "Y", "소송투바이 기본은 일반, (S급)은 코드의 (A급)"],
         ["이보드", None, None, "도장용", "", "", "Y", "이보드는 단 포장이 기본, 도장용은 적었을 때만"],
         ["글라스울", None, None, "", "글라스울", "그라스울", "Y", "글라스울=그라스울"],
@@ -94,15 +95,23 @@ def extract_spec(text: str):
     t = w = l = None
     amb: list[float] = []
 
+    # 두께와 합판 크기 약칭을 함께 적은 경우: 18*4*8, 4.6*3*6
+    m = re.search(rf"(?<![\d.])({NUM})\s*[Tt티]?\s*[*xX×]\s*([34])\s*[*xX×]\s*([68])(?![\d.])", s)
+    if m and (m.group(2), m.group(3)) in (("3", "6"), ("4", "8")):
+        t = float(m.group(1))
+        w, l = (910.0, 1820.0) if m.group(2) == "3" else (1220.0, 2440.0)
+        s = s[: m.start()] + " " + s[m.end():]
     # 합판 크기 약칭: 3*6(910×1820), 4*8(1220×2440)
     m = re.search(r"(?<![\d.*xX×])([34])\s*[*xX×]\s*([68])(?![\d.*xX×])", s)
-    if m and (m.group(1), m.group(2)) in (("3", "6"), ("4", "8")):
+    if w is not None:
+        m = None
+    elif m and (m.group(1), m.group(2)) in (("3", "6"), ("4", "8")):
         w, l = (910.0, 1820.0) if m.group(1) == "3" else (1220.0, 2440.0)
         s = s[: m.start()] + " " + s[m.end():]
         m = None
     else:
         m = re.search(rf"({NUM})\s*[xX×*]\s*({NUM})(?:\s*[xX×*]\s*({NUM}))?", s)
-    if m:
+    if m and w is None:
         if m.group(3):
             t, w, l = float(m.group(1)), float(m.group(2)), float(m.group(3))
         else:
@@ -114,14 +123,23 @@ def extract_spec(text: str):
         t = float(m.group(1))
         s = s[: m.start()] + " " + s[m.end():]
 
-    s = re.sub(r"(?i)mm", " ", s)
-    for m in list(re.finditer(rf"(?<![\w.])({NUM})(?![\w.])", s)):
+    s = re.sub(r"(?i)(\d)\s*mm", r"\1 ", s)
+    # 8-19 같은 모델 번호는 품명의 일부로 남긴다
+    keep = {}
+    def _protect(mm):
+        key = f"§{len(keep)}§"
+        keep[key] = mm.group(0)
+        return key
+    s = re.sub(r"(?<![\d.])\d+-\d+(?![\d.])", _protect, s)
+    for m in list(re.finditer(rf"(?<![\w.§])({NUM})(?![\w.§])", s)):
         v = float(m.group(1))
         if v >= 100 and l is None:
             l = v
         else:
             amb.append(v)
-    s = re.sub(rf"(?<![\w.])({NUM})(?![\w.])", " ", s)
+    s = re.sub(rf"(?<![\w.§])({NUM})(?![\w.§])", " ", s)
+    for k, v in keep.items():
+        s = s.replace(k, v)
 
     name = re.sub(r"[=＝\s]+", " ", s).strip()
     return name, t, w, l, amb
@@ -169,18 +187,52 @@ def preprocess_lines(text: str, ignore_notes: str = IGNORE_NOTES_DEFAULT) -> lis
     return out
 
 
+def _dash_qty(s: str):
+    """'규격-수량': 12*1220*2440-4, 4티-5장, 루바-3단. 8-19처럼 숫자끼리 붙은 품명은 수량으로 보지 않는다."""
+    m = re.search(rf"\s*-\s*({NUM})\s*{UNIT}?\s*$", s)
+    if not m:
+        return None
+    before = s[: m.start()].rstrip()
+    if not before:
+        return None
+    if re.search(rf"\d\s*[*xX×]\s*{NUM}$", before) or re.search(r"[Tt티가-힣A-Za-z)\]]$", before):
+        return m
+    return None
+
+
+def _bare_qty(s: str):
+    """단위 없이 띄어쓰기 뒤에 적은 수량: '방부목 38*90 2', 'MDF 9티 30'.
+    앞에 다른 숫자(규격)가 있고 1000 미만일 때만 수량으로 본다 ('구조재 3600' 같은 길이는 수량 아님)."""
+    m = re.search(rf"\s({NUM})\s*$", s)
+    if not m or float(m.group(1)) >= 1000 or "." in m.group(1):
+        return None
+    before = s[: m.start()]
+    if not re.search(r"\d", before):
+        # 숫자가 하나뿐이면: 합판·집성목류는 두께로('MDF 9'), 그 밖의 품목은 수량으로('석고 50') 본다
+        if any(w.lower() in before.lower() for w in THICK_ITEMS):
+            return None
+    return m
+
+
+THICK_ITEMS = ("합판", "오꾸메", "MDF", "집성", "계단재", "계단판재", "OSB", "자작", "알비자", "솔리드", "코아",
+               "이보드", "아이소핑크") + HEADER_WOODS
+
+
 def parse_line(raw: str) -> Parsed:
     s = raw.strip()
     p = Parsed(raw=raw)
-    m = (re.search(rf"[=＝]\s*({NUM})\s*{UNIT}?\s*$", s) or re.search(rf"\s({NUM})\s*{UNIT}\s*$", s)
-         or re.search(rf"-\s*({NUM})\s*{UNIT}\s*$", s))
+    m = (re.search(rf"[=＝]\s*({NUM})\s*{UNIT}?\s*$", s)
+         or re.search(rf"(?:\s|(?<=[가-힣A-Za-z)\]]))({NUM})\s*{UNIT}\s*$", s)
+         or _dash_qty(s) or _bare_qty(s))
     left = s
     if m:
         p.qty = float(m.group(1))
-        p.unit = m.group(2) or ""
+        p.unit = (m.group(2) if m.re.groups >= 2 else "") or ""
         left = s[: m.start()]
-    p.left = left.strip(" =＝")
+    p.left = left.strip(" =＝-")
     p.name, p.t, p.w, p.l, p.amb = extract_spec(left)
+    if p.name.strip() in HEADER_WOODS and (p.t is not None or p.amb):
+        p.name = f"{p.name.strip()} 집성목"
     return p
 
 
@@ -331,6 +383,18 @@ def _plain(x: str) -> str:
     return re.sub(r"[\s()\[\]]+", "", str(x)).lower()
 
 
+def hw_candidates(code_df: pd.DataFrame, item: str) -> list[tuple[str, str]]:
+    """코드가 연결되지 않은 철물: 연결표의 참고 후보를 먼저, 그다음 이름이 비슷한 코드를 보여준다."""
+    import hardware_prices as hp
+
+    txt = dict(zip(code_df["품목코드"].astype(str), code_df["_text"].astype(str)))
+    out = [(c, txt[c]) for c in hp.load_candidates().get(str(item).strip(), []) if c in txt]
+    for c, t in suggest_similar(code_df, item, 10):
+        if c not in {x for x, _ in out}:
+            out.append((c, t))
+    return out[:12]
+
+
 def suggest_similar(pool: pd.DataFrame, name: str, n: int = 8) -> list[tuple[str, str]]:
     """이름이 비슷한 코드 후보(숫자 제외). 자동 확정에는 쓰지 않고 사용자가 고를 때만 쓴다."""
     key = _plain(re.sub(NUM, "", name))
@@ -377,16 +441,17 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
 
     # 철물: 철물 단가표의 품목명과 정확히(또는 유일하게 포함) 일치하면 그 품목으로 확정
     hw_part: list[int] = []
-    if hw is not None and not hw.empty and not force_code:
+    if hw is not None and not hw.empty:
         import hardware_prices as hp
 
         exact, hw_part = hp.hw_lookup(p.left, hw)
         pick = exact[0] if len(exact) == 1 else (hw_part[0] if not exact and len(hw_part) == 1 else None)
-        if pick is not None:
+        mapped = str(hw.loc[pick, "품목코드"]).strip() if pick is not None else ""
+        if pick is not None and (not force_code or not mapped or force_code == mapped):
             r = hw.loc[pick]
-            issues, code = [], str(r["품목코드"]).strip()
+            issues, code = [], (force_code or mapped)
             if not code:
-                issues.append("철물 품목코드 미매핑 — [철물 단가 관리 > 품목코드 매핑]에서 연결 필요")
+                issues.append("철물 단가는 찾았지만 품목코드가 연결되지 않음 — ‘후보 보기’에서 코드를 고르세요")
             if p.qty is None:
                 issues.append("수량을 찾지 못함")
             price = hp.sell_price(r["매입가"], division)
@@ -397,9 +462,11 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
                 "규격 결정 근거": "철물 단가표 품목명 일치" if not issues else "사용자 확인 필요",
                 "매칭 상태": "확정" if not issues else "확인 필요",
                 "품목코드": code, "단가": price, "메모": "; ".join(issues),
-                "코드 품목명": r["품목"], "후보": [(code, r["품목"])] if code else [],
+                "코드 품목명": r["품목"],
+                "후보": [(code, r["품목"])] if code else hw_candidates(code_df, r["품목"]),
+                "_hw_item": r["품목"],
             }
-        if len(exact) > 1:
+        if len(exact) > 1 and not force_code:
             names = " / ".join(hw.loc[i, "품목"] for i in exact[:4])
             return {
                 "원본 입력": raw.strip(), "선택된 구분": division, "AI 분석 품목": p.left,
@@ -877,20 +944,23 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
             code_df = pd.concat([code_df[~code_df["품목코드"].isin(extra["품목코드"])], extra], ignore_index=True)
         price_df = (prepare_price_df(df_gs, load_code_map())
                     if df_gs is not None and not df_gs.empty else None)
-        hw = None
-        if conn is not None:
-            import hardware_prices as hp
+        import hardware_prices as hp
 
-            hw = hp.load_hardware(conn)
-            if not hw.empty:
-                c_rows, p_rows = hp.as_lookup_frames(hw, code_df)
-                code_df = pd.concat([code_df[~code_df["품목코드"].isin(c_rows["품목코드"])], c_rows],
-                                    ignore_index=True)
-                price_df = p_rows if price_df is None else pd.concat([price_df, p_rows], ignore_index=True)
+        hw, hw_src = hp.load_hardware_any(conn)
+        if hw.empty:
+            hw = None
+            st.caption("철물 단가: 불러오지 못함 (hardware_seed.csv 또는 시트 'hardware' 탭 확인)")
+        else:
+            st.caption(f"철물 단가: {hw_src} {len(hw)}건 (품목코드 연결 "
+                       f"{(hw['품목코드'].astype(str).str.strip() != '').sum()}건)")
+            c_rows, p_rows = hp.as_lookup_frames(hw, code_df)
+            code_df = pd.concat([code_df[~code_df["품목코드"].isin(c_rows["품목코드"])], c_rows],
+                                ignore_index=True)
+            price_df = p_rows if price_df is None else pd.concat([price_df, p_rows], ignore_index=True)
         lines = preprocess_lines(text, st.session_state.get("bulk_ignore", IGNORE_NOTES_DEFAULT))
         profs, rules_ = st.session_state["bulk_profiles"], st.session_state["bulk_rules"]
         st.session_state["bulk_ctx"] = dict(division=division, code_df=code_df, price_df=price_df, hw=hw,
-                                            profiles=profs, rules=rules_)
+                                            profiles=profs, rules=rules_, conn=conn)
         st.session_state["bulk_rows"] = [analyze_line(x, division, profs, code_df, price_df, rules_, hw)
                                          for x in lines]
         st.session_state["bulk_ver"] = st.session_state.get("bulk_ver", 0) + 1
@@ -949,6 +1019,8 @@ def _render_bulk_result(st, rows: list[dict]) -> None:
     ver = st.session_state.get("bulk_ver", 0)
     st.caption("🟢 확정(단가 없음 포함)은 출력되고, 🔴는 출력되지 않습니다. 🔴 줄은 맨 오른쪽 ‘후보 보기’를 체크하면 "
                "아래에 후보가 나오고, 고르면 바로 반영됩니다. 단가는 직접 고칠 수 있고 비워 두면 빈칸으로 출력됩니다.")
+    if st.session_state.get("bulk_msg"):
+        st.info(st.session_state.pop("bulk_msg"))
     view = build_view(rows)
     edited = st.data_editor(
         view, hide_index=True, use_container_width=True, key=f"bulk_editor_{ver}",
@@ -995,6 +1067,12 @@ def _render_bulk_result(st, rows: list[dict]) -> None:
                 if _price_of(new) is None and _price_of(r) is not None:
                     new["단가"] = r["단가"]          # 직접 입력한 단가는 유지
                 rows[i] = new
+                if r.get("_hw_item") and ctx.get("hw") is not None:
+                    import hardware_prices as hp
+                    hw = ctx["hw"]
+                    if not (hw["품목코드"] == code).any():
+                        hw.loc[hw["품목"] == r["_hw_item"], "품목코드"] = code
+                        st.session_state["bulk_msg"] = hp.save_mapping(ctx.get("conn"), r["_hw_item"], code)
                 st.session_state["bulk_ver"] = ver + 1
                 st.rerun()
         if len(picked) > 1:
