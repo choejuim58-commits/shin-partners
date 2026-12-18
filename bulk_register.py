@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-18 16:10"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
+VERSION = "2026-12-18 16:00"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -872,13 +872,6 @@ def load_code_db(file) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
-CODE_FILE = os.path.join(_HERE, "item_codes.xlsx")   # 저장된 품목코드 목록 (순번/품목명/품목코드)
-
-
-def default_code_file():
-    return CODE_FILE if os.path.exists(CODE_FILE) else None
-
-
 def load_code_map(path: str = os.path.join(_HERE, "price_code_map.csv")) -> pd.DataFrame | None:
     """단가표 행 ↔ 품목코드 대조표 (item_type, name, remark, 품목코드). 없으면 None."""
     try:
@@ -976,13 +969,7 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
     st.caption(f"버전 {VERSION}")
 
     division = st.radio("① 구분 선택 (필수)", DIVISIONS, index=None, horizontal=True, key="bulk_div")
-    code_file = default_code_file()
-    with st.expander("② 품목코드 목록 " + ("(저장된 파일 사용 중)" if code_file else "— 저장된 파일 없음, 업로드 필요")):
-        st.caption("저장된 목록: GitHub의 item_codes.xlsx. 품목이 바뀌면 새 엑셀을 같은 이름(item_codes.xlsx)으로 "
-                   "GitHub에 올리면 계속 반영됩니다. 아래 업로드는 이번 작업에만 적용됩니다.")
-        up = st.file_uploader("다른 품목코드 엑셀로 바꾸기 (이번 작업만)", type=["xls", "xlsx"], key="bulk_code")
-        if up is not None:
-            code_file = up
+    code_file = st.file_uploader("② 품목코드 엑셀 업로드", type=["xls", "xlsx"], key="bulk_code")
     text = st.text_area(
         "③ 품목 입력 (한 줄에 하나)", height=160, key="bulk_text",
         placeholder="멀바우 계단재 30T 5개\n오꾸메 17.5 = 3장\n히노끼 루바(유절) 2400 = 3단",
@@ -1025,8 +1012,6 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
     ready = bool(division and code_file and text.strip())
     if st.button("🔍 AI 품목 분석", type="primary", disabled=not ready):
         try:
-            if hasattr(code_file, "seek"):
-                code_file.seek(0)
             code_df = load_code_db(code_file)
         except Exception as exc:
             st.error(f"품목코드 파일을 읽지 못했습니다: {exc}")
