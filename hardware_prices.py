@@ -35,7 +35,8 @@ def sell_price(cost, division: str) -> int:
 
 
 def norm(s) -> str:
-    return re.sub(r"[\s()/*,.\-·]", "", str(s)).lower()
+    s = re.sub(r"(\d)\s*티", r"\1t", str(s))      # 50티 = 50T
+    return re.sub(r"[\s()/*,.\-·]", "", s).lower()
 
 
 def _clean_name(v) -> str:
@@ -92,8 +93,9 @@ def load_hardware(conn) -> pd.DataFrame:
         return pd.DataFrame(columns=HW_COLS)
 
 
-SEED_FILE = "hardware_seed.csv"      # 기본 철물 단가표 (Google Sheet 'hardware' 탭이 비어 있을 때 사용)
-MAP_FILE = "hw_code_map.csv"         # 철물 품목 ↔ 품목코드 연결표
+_HERE = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
+SEED_FILE = __import__("os").path.join(_HERE, "hardware_seed.csv")   # 기본 철물 단가표 (시트 'hardware' 탭이 비어 있을 때)
+MAP_FILE = __import__("os").path.join(_HERE, "hw_code_map.csv")      # 철물 품목 ↔ 품목코드 연결표
 
 
 def load_seed(path: str = SEED_FILE) -> pd.DataFrame:

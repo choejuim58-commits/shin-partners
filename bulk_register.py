@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import difflib
 import io
+import os
 import re
 from dataclasses import dataclass, field
 
 import pandas as pd
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -33,6 +36,7 @@ PROFILE_COLS = [
 SEED_PROFILES = pd.DataFrame(
     [
         ["계단재", "계단재;계단판재", "*", None, 300, 3600, "mm", "두께;길이", "30;38", "개", "Y", "Y", "부속;대봉;소봉;반봉;홈;핸드레일"],
+        ["다루끼·투바이", "다루끼;투바이", "*", None, None, 3600, "mm", "두께;폭;길이", "", "단", "Y", "Y", "반다루끼;폼다루끼"],
         ["석고보드", "석고", "*", 9.5, 900, 1800, "mm", "두께", "", "장", "Y", "Y", "방수;방화;방균;차음"],
         ["합판류(4x8)", "합판;오꾸메;MDF;집성목;집성판재;MLH;콤비;알비자;낙엽송;태고;오징어;코아;자작;OSB", "*", None, 1220, 2440, "mm", "두께", "", "장", "Y", "Y", ""],
     ],
@@ -54,14 +58,15 @@ SEED_RULES = pd.DataFrame(
          "그냥 '석고'는 석고보드(자이). 크라우프 등은 (크라우프)처럼 적었을 때만"],
         ["코아", None, None, "파인", "", "", "Y", "코아(라왕)=코아합판(라왕), 파인/라왕은 적었을 때만"],
         ["실리콘", None, None, "반투명;바이오;우레탄;마스터씰", "", "", "Y", "실리콘: 반투명·바이오·우레탄은 적었을 때만"],
-        ["투바이", None, None, "(A급)", "S급", "A급", "Y", "소송투바이 기본은 일반, (S급)은 코드의 (A급)"],
+        ["투바이", None, None, "(A급);LVL", "S급", "A급", "Y", "소송투바이 기본은 일반, (S급)은 코드의 (A급), LVL은 적었을 때만"],
         ["이보드", None, None, "도장용", "", "", "Y", "이보드는 단 포장이 기본, 도장용은 적었을 때만"],
         ["글라스울", None, None, "", "글라스울", "그라스울", "Y", "글라스울=그라스울"],
         ["고무나무", None, None, "!(사이드);!중국산", "", "", "Y", "고무나무는 항상 (탑)"],
         ["각재", None, None, "!솔리드", "", "", "Y", "라왕 각재는 항상 집성"],
         ["방부목", None, None, "크로바", "", "", "Y", "방부목은 일반 (크로바는 적었을 때만)"],
         ["방부데크", None, None, "!무방부", "", "", "Y", "방부데크는 무방부 데크재가 아님"],
-        ["다루끼", None, None, "!(B급);(A급)", "", "", "Y", "소송다루끼: B급 사용 안 함, A급은 적었을 때만"],
+        ["다루끼", None, None, "!(B급);(A급);LVL;(2.0)", "S급", "A급", "Y",
+         "소송다루끼: B급 사용 안 함, (S급)=코드의 (A급), LVL·2.0은 적었을 때만"],
         ["자작합판", None, None, "러시아", "", "", "Y", "자작합판은 러시아라고 적었을 때만 러시아"],
         ["히노끼", None, None, "단판무절;마사;유절", "", "", "Y", "히노끼: 유절·단판무절·마사는 적었을 때만 (집성목 기본은 무절·혼합)"],
         ["라왕합판", None, None, "", "라왕합판", "일반합판(라왕)", "Y", "라왕합판은 코드에 '일반합판(라왕)'으로 저장됨"],
@@ -114,6 +119,8 @@ def extract_spec(text: str):
     if m and w is None:
         if m.group(3):
             t, w, l = float(m.group(1)), float(m.group(2)), float(m.group(3))
+        elif float(m.group(1)) < 500 and float(m.group(2)) < 500:
+            t, w = float(m.group(1)), float(m.group(2))     # 30*30, 38*90: 단면 규격, 길이는 생략
         else:
             w, l = float(m.group(1)), float(m.group(2))
         s = s[: m.start()] + " " + s[m.end():]
@@ -152,6 +159,12 @@ IGNORE_NOTES_DEFAULT = "한국목재,은딱지"
 HEADER_WOODS = ("오크", "애쉬", "멀바우", "라왕", "미송", "히노끼", "아카시아", "고무나무", "삼나무")
 
 
+NAME_SYNONYMS = {
+    "방수보드": "방수석고", "방화보드": "방화석고", "방균보드": "방균석고", "차음보드": "차음석고",
+    "건타입": "건용", "글라스울": "그라스울",
+}
+
+
 def clean_notes(line: str, ignore_words: list[str]) -> str:
     """거래처·별칭·수량 보조 설명 같은 괄호 메모를 지운다. (무절)·(S급)·(크라우프)처럼 품목을 가르는 괄호는 남긴다."""
     def repl(m):
@@ -161,7 +174,12 @@ def clean_notes(line: str, ignore_words: list[str]) -> str:
         if re.fullmatch(rf"\d+\s*(단|자|척|개|장|롤|박스|묶음)", c) or c.endswith("제품"):
             return " "
         return m.group(0)
-    return re.sub(r"\s+", " ", re.sub(r"\(([^)]*)\)", repl, line)).strip()
+    # 수량 뒤에 붙은 괄호는 사람·현장 메모: '= 4개(서준)'
+    line = re.sub(rf"({NUM}\s*{UNIT}?)\s*\([^)]*\)\s*$", r"\1", line) if re.search(r"[=＝\-]", line) else line
+    out = re.sub(r"\s+", " ", re.sub(r"\(([^)]*)\)", repl, line)).strip()
+    for a, b in NAME_SYNONYMS.items():
+        out = out.replace(a, b)
+    return out
 
 
 def preprocess_lines(text: str, ignore_notes: str = IGNORE_NOTES_DEFAULT) -> list[str]:
@@ -309,8 +327,13 @@ def find_candidates(df: pd.DataFrame, tokens: list, hard: list[float], soft: lis
     out: list[tuple[float, int]] = []
     for idx, text in df["_text"].items():
         norm = re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", str(text))).lower()
-        if not all(any(re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", a)).lower() in norm
-                       for a in ([tk] if isinstance(tk, str) else tk)) for tk in tokens):
+        def _has(a):
+            a = re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", a)).lower()
+            if a in norm:
+                return True
+            parts = re.findall(r"\d+(?:\.\d+)?|[^\d]+", a)
+            return len(parts) > 1 and all(x in norm for x in parts)
+        if not all(any(_has(a) for a in ([tk] if isinstance(tk, str) else tk)) for tk in tokens):
             continue
         nums = [float(x) for x in re.findall(NUM, str(text))]
         has_dims = any(n >= 100 for n in nums)
@@ -368,7 +391,7 @@ def _price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all, ap
     tts = list(dict.fromkeys(x for x in (t_input, ft) if x is not None)) or [None]
     for toks in (tokens, tokens_alt):
         for tt in tts:
-            sq = [tt, fw, fl] if (typed_all and tt is not None and fw is not None and fl is not None) else None
+            sq = [tt, fw, fl] if (tt is not None and fw is not None and fl is not None) else None
             pc = find_candidates(pp, toks, [tt] if tt is not None else [], wl, sq, approx)
             pc = [i for i in pc if not any(x in str(pp.loc[i, "_text"]) for x in excl)]
             if len(pc) > 1:  # 품목군 이름이 정확히 같은 행을 우선
@@ -538,7 +561,9 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
 
     user_dims = {"두께": t, "폭": w, "길이": l}
     typed_all = all(v is not None for v in (t, w, l))
-    seq_in = [t, w, l] if typed_all else ([w, l] if (t is None and w is not None and l is not None) else None)
+    seq_in = ([t, w, l] if typed_all
+              else [w, l] if (t is None and w is not None and l is not None)
+              else [t, w] if (t is not None and w is not None and l is None) else None)
     auto_filled: dict[str, float] = {}
 
     # 프로필 기본값 보완 (승인 + 자동보완 허용인 경우만)
@@ -632,6 +657,8 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         if re.search(r"[\ue000-\uf8ff]", code):
             issues.append("품목코드에 깨진 문자가 있어 자동 사용 불가 — 원본 코드 확인 필요")
         _, ct, cw, cl, _ = extract_spec(code_name)
+        if not re.search(r"\d\s*[*xX×]\s*\d", code_name.split("|")[-1]):
+            ct = cw = cl = None        # 규격 표기가 없는 품목(본드 205 등)은 숫자를 규격으로 보지 않는다
         typed_vals = [v for v in (ft, fw, fl) if v is not None]   # 사용자가 적었거나 프로필로 정해진 값
         # 프로필/입력으로 못 채운 규격은 DB의 유일 규격으로 보완 (우선순위 4)
         for key, cur, cv in (("두께", ft, ct), ("폭", fw, cw), ("길이", fl, cl)):
@@ -789,7 +816,7 @@ def load_code_db(file) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
-def load_code_map(path: str = "price_code_map.csv") -> pd.DataFrame | None:
+def load_code_map(path: str = os.path.join(_HERE, "price_code_map.csv")) -> pd.DataFrame | None:
     """단가표 행 ↔ 품목코드 대조표 (item_type, name, remark, 품목코드). 없으면 None."""
     try:
         return pd.read_csv(path, dtype=str).fillna("")
@@ -797,7 +824,7 @@ def load_code_map(path: str = "price_code_map.csv") -> pd.DataFrame | None:
         return None
 
 
-def load_extra_codes(path: str = "extra_codes.csv") -> pd.DataFrame | None:
+def load_extra_codes(path: str = os.path.join(_HERE, "extra_codes.csv")) -> pd.DataFrame | None:
     """코드 파일에 없는 품목을 직접 추가하는 목록. 열: 품목코드, 품목명, 구분(비우면 공용)."""
     try:
         d = pd.read_csv(path, dtype=str).fillna("")
