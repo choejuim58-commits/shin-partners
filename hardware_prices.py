@@ -224,7 +224,9 @@ def hw_lookup(left: str, hw: pd.DataFrame) -> tuple[list[int], list[int]]:
         return [], []
     names = hw["품목"].map(norm)
     exact = list(hw.index[names == nl])
-    part = list(hw.index[names.str.contains(re.escape(nl), regex=True)])
+    # 'ST38'이 'JST38'에 잡히지 않도록 영문·숫자로 시작하는 입력은 앞 글자가 영문이 아닐 때만 포함 일치
+    pat = ("(?<![a-z])" if re.match(r"[a-z0-9]", nl) else "") + re.escape(nl) + ("(?![0-9])" if re.search(r"[0-9]$", nl) else "")
+    part = list(hw.index[names.str.contains(pat, regex=True)])
     return exact, part
 
 

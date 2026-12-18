@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+VERSION = "2026-12-18 15:40"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -57,6 +58,8 @@ SEED_RULES = pd.DataFrame(
         ["석고", None, None, "!석고본드;크라우프;KCC;방수석고;방화석고;방균석고;차음석고", "", "", "Y",
          "그냥 '석고'는 석고보드(자이). 크라우프 등은 (크라우프)처럼 적었을 때만"],
         ["코아", None, None, "파인", "", "", "Y", "코아(라왕)=코아합판(라왕), 파인/라왕은 적었을 때만"],
+        ["", None, None, "스텐타카;타카총;피스톤", "", "", "Y", "타카핀: 스텐·타카총·피스톤은 적었을 때만"],
+        ["우레탄폼", None, None, "일회용;월드", "", "", "Y", "건용폼 기본은 오공 파란(0005550188), 일회용·월드는 적었을 때만"],
         ["실리콘", None, None, "반투명;바이오;우레탄;마스터씰", "", "", "Y", "실리콘: 반투명·바이오·우레탄은 적었을 때만"],
         ["투바이", None, None, "(A급);LVL", "S급", "A급", "Y", "소송투바이 기본은 일반, (S급)은 코드의 (A급), LVL은 적었을 때만"],
         ["이보드", None, None, "도장용", "", "", "Y", "이보드는 단 포장이 기본, 도장용은 적었을 때만"],
@@ -149,6 +152,9 @@ def extract_spec(text: str):
         s = s.replace(k, v)
 
     name = re.sub(r"[=＝\s]+", " ", s).strip()
+    if not re.search(r"[가-힣A-Za-z]", name) and t is None and w is None and len(amb) + (l is not None) == 1:
+        name = fmt(l if l is not None else amb[0])      # '630 - 1갑'처럼 모델 번호만 적은 경우
+        l, amb = None, []
     return name, t, w, l, amb
 
 
@@ -161,7 +167,7 @@ HEADER_WOODS = ("오크", "애쉬", "멀바우", "라왕", "미송", "히노끼"
 
 NAME_SYNONYMS = {
     "방수보드": "방수석고", "방화보드": "방화석고", "방균보드": "방균석고", "차음보드": "차음석고",
-    "건타입": "건용", "글라스울": "그라스울",
+    "건타입": "건용", "글라스울": "그라스울", "건용폼": "우레탄폼(건용)",
 }
 
 
@@ -247,6 +253,7 @@ def parse_line(raw: str) -> Parsed:
         p.qty = float(m.group(1))
         p.unit = (m.group(2) if m.re.groups >= 2 else "") or ""
         left = s[: m.start()]
+    left = left.rstrip(" =＝-")
     p.left = left.strip(" =＝-")
     p.name, p.t, p.w, p.l, p.amb = extract_spec(left)
     if p.name.strip() in HEADER_WOODS and (p.t is not None or p.amb):
@@ -329,9 +336,14 @@ def find_candidates(df: pd.DataFrame, tokens: list, hard: list[float], soft: lis
         norm = re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", str(text))).lower()
         def _has(a):
             a = re.sub(r"[\[\]]", "", re.sub(r"[\s()]+", "", a)).lower()
+            if re.fullmatch(r"[a-z]+-?\d+[a-z]*", a):
+                # 모델 번호(ST38, F30, T57): 앞에 영문이 붙은 다른 모델(JST38)이나 뒤에 숫자가 이어지는 경우는 제외
+                return re.search(rf"(?<![a-z]){re.escape(a)}(?![0-9])", norm) is not None
             if a in norm:
                 return True
-            parts = re.findall(r"\d+(?:\.\d+)?|[^\d]+", a)
+            if not re.search(r"[가-힣]", a):
+                return False
+            parts = re.findall(r"\d+(?:\.\d+)?|[^\d]+", a)      # 205본드 → 205 + 본드
             return len(parts) > 1 and all(x in norm for x in parts)
         if not all(any(_has(a) for a in ([tk] if isinstance(tk, str) else tk)) for tk in tokens):
             continue
@@ -522,13 +534,16 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     allowed_t = [float(x) for x in str(prof["허용두께"]).split(";") if x.strip()] if prof is not None else []
 
     # 두께인지 불명확한 숫자 (예: 오꾸메 17.5)
+    amb_hard: list[float] = []
     if p.amb:
         if prof is not None and "두께" in changeable and t is None and len(p.amb) == 1:
             t = p.amb[0]
             basis["두께"] = "사용자 직접 입력"
             entered = (entered + " " if entered else "") + f"{fmt(t)}(두께로 해석)"
-        else:
+        elif prof is not None:
             issues.append(f"숫자 {', '.join(fmt(a) for a in p.amb)}이(가) 두께/길이 중 무엇인지 불명확")
+        else:
+            amb_hard = list(p.amb)     # 아연피스 38MM, 윙피스 45 → 품목 이름에 그 숫자가 있어야 함
 
     # 승인된 규격 변환 규칙
     t_input = t  # 변환 전 두께: 단가표는 판매 기준 규격(예: 17.5T)으로 되어 있을 수 있다
@@ -589,7 +604,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     tokens = re.findall(r"\([^)]*\)|[^\s()]+", p.name)
     tokens_alt = [[tk, a] if (a := alias.get(tk) or alias.get(tk.strip("()[]"))) else tk for tk in tokens]
     pool = code_df if force_code else code_df[code_df["구분"].isin([division, "*"])]
-    hard = [x for x in (t, w, l) if x is not None]
+    hard = [x for x in (t, w, l) if x is not None] + amb_hard
     soft = [x for x in (auto_filled.get("두께"), auto_filled.get("폭"), auto_filled.get("길이")) if x is not None]
     # ① 단가표↔품목코드 대조표(기준)에서 먼저 찾는다
     via_map = False
@@ -614,6 +629,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     # ② 대조표에 없으면 코드 파일의 이름으로 찾는다
     cond_hidden: list[int] = []
     approx_used = False
+    is_pin = bool(re.fullmatch(r"(?i)\s*[A-Z]{0,3}-?\d{2,4}[A-Z]?\s*", p.name)) or "타카" in p.name
     if not via_map:
         approx_used = False
         for approx in (False, True):
@@ -621,6 +637,10 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
             pre = [i for i in pre if not any(x in str(pool.loc[i, "_text"]) for x in excl_always)]
             cands = [i for i in pre if not any(x in str(pool.loc[i, "_text"]) for x in excl)]
             cond_hidden = pre if (pre and not cands) else []
+            if is_pin and len(cands) > 1 and not re.search(r"(?i)제일|jitool", p.name):
+                # 타카핀은 브랜드를 안 적으면 갑을이 기본 (갑을 제품이 없으면 그대로)
+                gab = [i for i in cands if "갑을" in str(pool.loc[i, "_text"])]
+                cands = gab or cands
             if cands or cond_hidden:
                 approx_used = approx
                 break
@@ -910,6 +930,7 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
     import streamlit as st
 
     st.subheader("📝 AI 품목 일괄등록 (품목거래일괄등록 양식 자동 작성)")
+    st.caption(f"버전 {VERSION}")
 
     division = st.radio("① 구분 선택 (필수)", DIVISIONS, index=None, horizontal=True, key="bulk_div")
     code_file = st.file_uploader("② 품목코드 엑셀 업로드", type=["xls", "xlsx"], key="bulk_code")
