@@ -359,14 +359,16 @@ def render_hardware_tab(conn) -> None:
     with t3:
         unmapped = hw[hw["품목코드"].astype(str).str.strip() == ""] if not hw.empty else hw
         st.write(f"품목코드 미매핑 {len(unmapped)}건 / 전체 {len(hw)}건 (미매핑 품목은 일괄등록에서 ‘확인 필요’로 남습니다)")
-        code_file = st.session_state.get("bulk_code")
+        import bulk_register
+        code_file = st.session_state.get("bulk_code") or bulk_register.default_code_file()
         if unmapped.empty:
             st.success("모든 철물 품목이 매핑되었습니다.") if not hw.empty else None
         elif code_file is None:
             st.info("‘AI 품목 일괄등록’ 탭에서 품목코드 엑셀을 먼저 업로드해 주세요.")
         else:
             import bulk_register
-            code_file.seek(0)
+            if hasattr(code_file, "seek"):
+                code_file.seek(0)
             cdf = bulk_register.load_code_db(code_file)
             item = st.selectbox("매핑할 철물 품목", unmapped["품목"].tolist(), key="hw_map_item")
             kw = st.text_input("품목코드 파일에서 검색 (비우면 비슷한 이름 순)", key="hw_map_kw")

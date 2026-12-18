@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-18 15:40"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
+VERSION = "2026-12-18 16:10"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -95,6 +95,7 @@ class Parsed:
     qty: float | None = None
     unit: str = ""
     left: str = ""  # 수량을 뺀 입력 문구
+    note: str = ""  # 번들 환산 등 알려줄 내용
 
 
 def extract_spec(text: str):
@@ -168,6 +169,7 @@ HEADER_WOODS = ("오크", "애쉬", "멀바우", "라왕", "미송", "히노끼"
 NAME_SYNONYMS = {
     "방수보드": "방수석고", "방화보드": "방화석고", "방균보드": "방균석고", "차음보드": "차음석고",
     "건타입": "건용", "글라스울": "그라스울", "건용폼": "우레탄폼(건용)",
+    "일반석고": "석고보드", "일반 석고": "석고보드",
 }
 
 
@@ -185,6 +187,7 @@ def clean_notes(line: str, ignore_words: list[str]) -> str:
     out = re.sub(r"\s+", " ", re.sub(r"\(([^)]*)\)", repl, line)).strip()
     for a, b in NAME_SYNONYMS.items():
         out = out.replace(a, b)
+    out = re.sub(r"(?<=[가-힣\s])집성(?=\s|\d|$)", "집성목", out)     # '삼나무 집성 12' → 삼나무 집성목 12
     return out
 
 
@@ -242,9 +245,34 @@ THICK_ITEMS = ("합판", "오꾸메", "MDF", "집성", "계단재", "계단판�
                "이보드", "아이소핑크") + HEADER_WOODS
 
 
+BUNDLE = r"(?:번들|밴들|번둘|밴드|bundle)"
+
+
+def _bundle_qty(s: str):
+    """번들 수량: '= 1번들(82매)' (번들 수 + 번들당 매수) 또는 '- 220*1밴들' (번들당 매수 × 번들 수)."""
+    m = re.search(rf"[=＝\-]?\s*({NUM})\s*{BUNDLE}\s*\(\s*({NUM})\s*(?:매|장)?\s*\)\s*$", s)
+    if m:
+        return m, float(m.group(1)), float(m.group(2))
+    m = re.search(rf"[=＝\-]?\s*({NUM})\s*(?:매|장)?\s*[*xX×]\s*({NUM})\s*{BUNDLE}\s*$", s)
+    if m:
+        return m, float(m.group(2)), float(m.group(1))
+    return None
+
+
 def parse_line(raw: str) -> Parsed:
     s = raw.strip()
     p = Parsed(raw=raw)
+    b = _bundle_qty(s)
+    if b:
+        m, bundles, per = b
+        p.qty, p.unit = bundles * per, "장"
+        p.note = f"{fmt(bundles)}번들 × {fmt(per)}매 = {fmt(p.qty)}매"
+        left = s[: m.start()].rstrip(" =＝-")
+        p.left = left
+        p.name, p.t, p.w, p.l, p.amb = extract_spec(left)
+        if p.name.strip() in HEADER_WOODS and (p.t is not None or p.amb):
+            p.name = f"{p.name.strip()} 집성목"
+        return p
     m = (re.search(rf"[=＝]\s*({NUM})\s*{UNIT}?\s*$", s)
          or re.search(rf"(?:\s|(?<=[가-힣A-Za-z)\]]))({NUM})\s*{UNIT}\s*$", s)
          or _dash_qty(s) or _bare_qty(s))
@@ -518,6 +546,11 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     entered = spec_str(p.t, p.w, p.l) or (fmt(p.l) and f"길이 {fmt(p.l)}") or ""
 
     t, w, l = p.t, p.w, p.l
+    # MDF 3T·4.5T는 원래 고밀도 제품(코드에는 그냥 MDF로 등록): '고밀도'를 적어도 같은 코드·단가로 처리
+    mdf_t = t if t is not None else (p.amb[0] if len(p.amb) == 1 else None)
+    if re.search(r"(?i)MDF", p.name) and mdf_t in (3.0, 4.5) and "고밀도" in p.name:
+        p.name = re.sub(r"\s+", " ", p.name.replace("고밀도", " ")).strip()
+        notes.append("MDF 3T·4.5T는 기본이 고밀도 — 일반 MDF 코드로 처리")
     for k, v in (("두께", t), ("폭", w), ("길이", l)):
         if v is not None:
             basis[k] = "사용자 직접 입력"
@@ -801,6 +834,9 @@ def analyze_line(raw: str, division: str, profiles: pd.DataFrame, code_df: pd.Da
         _analyze_core(raw, division, profiles, code_df, price_df, rules, hw, force_code), hw)
     res.setdefault("코드 품목명", "")
     res.setdefault("후보", [])
+    note = parse_line(raw).note
+    if note:
+        res["메모"] = "; ".join(x for x in (note, res.get("메모", "")) if x)
     return res
 
 
@@ -834,6 +870,13 @@ def load_code_db(file) -> pd.DataFrame:
     if not frames:
         raise ValueError("품목코드 파일에서 [품목코드 열 + 품목명 열]을 찾지 못했습니다.")
     return pd.concat(frames, ignore_index=True)
+
+
+CODE_FILE = os.path.join(_HERE, "item_codes.xlsx")   # 저장된 품목코드 목록 (순번/품목명/품목코드)
+
+
+def default_code_file():
+    return CODE_FILE if os.path.exists(CODE_FILE) else None
 
 
 def load_code_map(path: str = os.path.join(_HERE, "price_code_map.csv")) -> pd.DataFrame | None:
@@ -933,7 +976,13 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
     st.caption(f"버전 {VERSION}")
 
     division = st.radio("① 구분 선택 (필수)", DIVISIONS, index=None, horizontal=True, key="bulk_div")
-    code_file = st.file_uploader("② 품목코드 엑셀 업로드", type=["xls", "xlsx"], key="bulk_code")
+    code_file = default_code_file()
+    with st.expander("② 품목코드 목록 " + ("(저장된 파일 사용 중)" if code_file else "— 저장된 파일 없음, 업로드 필요")):
+        st.caption("저장된 목록: GitHub의 item_codes.xlsx. 품목이 바뀌면 새 엑셀을 같은 이름(item_codes.xlsx)으로 "
+                   "GitHub에 올리면 계속 반영됩니다. 아래 업로드는 이번 작업에만 적용됩니다.")
+        up = st.file_uploader("다른 품목코드 엑셀로 바꾸기 (이번 작업만)", type=["xls", "xlsx"], key="bulk_code")
+        if up is not None:
+            code_file = up
     text = st.text_area(
         "③ 품목 입력 (한 줄에 하나)", height=160, key="bulk_text",
         placeholder="멀바우 계단재 30T 5개\n오꾸메 17.5 = 3장\n히노끼 루바(유절) 2400 = 3단",
@@ -976,6 +1025,8 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
     ready = bool(division and code_file and text.strip())
     if st.button("🔍 AI 품목 분석", type="primary", disabled=not ready):
         try:
+            if hasattr(code_file, "seek"):
+                code_file.seek(0)
             code_df = load_code_db(code_file)
         except Exception as exc:
             st.error(f"품목코드 파일을 읽지 못했습니다: {exc}")
