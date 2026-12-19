@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-18 16:10"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
+VERSION = "2026-12-18 16:15"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -188,6 +188,10 @@ def clean_notes(line: str, ignore_words: list[str]) -> str:
     for a, b in NAME_SYNONYMS.items():
         out = out.replace(a, b)
     out = re.sub(r"(?<=[가-힣\s])집성(?=\s|\d|$)", "집성목", out)     # '삼나무 집성 12' → 삼나무 집성목 12
+    # 합성데크 색: '다크'만 적으면 다크브라운, '그레이'는 다크그레이
+    out = re.sub(r"다크(?!\s*(?:브라운|그레이))", "다크브라운", out)
+    out = re.sub(r"(?<!히노끼)(?<!히노끼\s)(?<!히노끼\()평몰딩", "합성몰딩", out) if "히노끼" not in out else out
+    out = re.sub(r"(?<!다크)(?<!다크\s)그레이", "다크그레이", out)
     return out
 
 
@@ -1184,7 +1188,10 @@ def _render_bulk_result(st, rows: list[dict]) -> None:
     st.write(f"출력 가능 {len(ok)}건 / 제외 {len(df) - len(ok)}건")
     if not ok.empty:
         data, ext = to_template_bytes(ok)
-        st.download_button(f"📥 품목거래일괄등록.{ext} 다운로드", data,
-                           file_name=f"품목거래일괄등록.{ext}", type="primary")
+        fname = st.text_input("저장할 파일 이름", value="품목거래일괄등록", key="bulk_fname",
+                              help="확장자(.xls)는 자동으로 붙습니다. 예: 12월18일 서준 발주")
+        fname = re.sub(r"[\\/:*?\"<>|]+", " ", fname).strip()
+        fname = re.sub(rf"\.{ext}$", "", fname, flags=re.I).strip() or "품목거래일괄등록"
+        st.download_button(f"📥 {fname}.{ext} 다운로드", data, file_name=f"{fname}.{ext}", type="primary")
     with st.expander("상세 보기 (근거·메모·품목코드)"):
         st.dataframe(df.drop(columns=["후보"], errors="ignore"), hide_index=True, use_container_width=True)
