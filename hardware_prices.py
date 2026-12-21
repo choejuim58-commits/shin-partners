@@ -161,6 +161,22 @@ def load_hardware_any(conn) -> tuple[pd.DataFrame, str]:
     return hw.reset_index(drop=True), src
 
 
+def search_rows(conn) -> tuple[pd.DataFrame, str]:
+    """단가 검색 탭용: 철물 매입가로 수입상·합판상 판매가를 계산해 단가표와 같은 열로 돌려준다."""
+    hw, src = load_hardware_any(conn)
+    rows = []
+    for _, r in hw.iterrows():
+        for d in RATES:
+            rows.append({
+                "category": d,
+                "item_type": f"철물·소모품 / {r['분류']}".rstrip(" /"),
+                "name": r["품목"],
+                "price": sell_price(r["매입가"], d),
+                "remark": r["비고"],
+            })
+    return pd.DataFrame(rows, columns=["category", "item_type", "name", "price", "remark"]), src
+
+
 def save_hardware(conn, df: pd.DataFrame, changes: pd.DataFrame | None = None) -> None:
     if df.empty:
         raise ValueError("빈 단가표는 저장하지 않습니다.")

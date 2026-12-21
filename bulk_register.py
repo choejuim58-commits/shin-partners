@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-18 16:15"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
+VERSION = "2026-12-21 08:40"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -37,7 +37,8 @@ PROFILE_COLS = [
 SEED_PROFILES = pd.DataFrame(
     [
         ["계단재", "계단재;계단판재", "*", None, 300, 3600, "mm", "두께;길이", "30;38", "개", "Y", "Y", "부속;대봉;소봉;반봉;홈;핸드레일"],
-        ["다루끼·투바이", "다루끼;투바이", "*", None, None, 3600, "mm", "두께;폭;길이", "", "단", "Y", "Y", "반다루끼;폼다루끼"],
+        ["다루끼", "다루끼", "*", 30, 30, 3600, "mm", "두께;폭;길이", "", "단", "Y", "Y", "반다루끼;폼다루끼;투바이"],
+        ["투바이", "투바이", "*", 30, 69, 3600, "mm", "두께;폭;길이", "", "단", "Y", "Y", ""],
         ["석고보드", "석고", "*", 9.5, 900, 1800, "mm", "두께", "", "장", "Y", "Y", "방수;방화;방균;차음"],
         ["합판류(4x8)", "합판;오꾸메;MDF;집성목;집성판재;MLH;콤비;알비자;낙엽송;태고;오징어;코아;자작;OSB", "*", None, 1220, 2440, "mm", "두께", "", "장", "Y", "Y", ""],
     ],
@@ -634,6 +635,8 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     fw = w if w is not None else auto_filled.get("폭")
     fl = l if l is not None else auto_filled.get("길이")
     ft = t if t is not None else auto_filled.get("두께")
+    if prof is not None and auto_filled and all(v is not None for v in (ft, fw, fl)):
+        seq_in = [ft, fw, fl]     # 프로필 기본 규격까지 채워지면 그 규격 순서 그대로 찾는다 (다루끼 30*30*3600)
 
     # 품목코드 후보 (선택한 구분 안에서만)
     code, code_name = "", ""

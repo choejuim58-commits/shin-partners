@@ -17,8 +17,10 @@ import pandas as pd
 import requests
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
+
 import bulk_register
 import hardware_prices
+
 
 # ---------------------------------------------------------
 # 0. Streamlit 기본 설정
@@ -75,6 +77,12 @@ def get_gs_data() -> pd.DataFrame:
     ).fillna(0).astype(int)
 
     return df
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_hw_search_data() -> tuple[pd.DataFrame, str]:
+    """철물·소모품 판매가(매입가 × 배율)를 단가표와 같은 형식으로 만든다."""
+    return hardware_prices.search_rows(get_gs_connection())
 
 
 def save_gs_data(df: pd.DataFrame) -> None:
@@ -499,6 +507,7 @@ tab_onedrive, tab_search, tab_manual, tab_edit, tab_bulk, tab_hw = st.tabs(
     ]
 )
 
+
 # --- 탭 1: OneDrive 실시간 수량 ---
 with tab_onedrive:
     col_title, col_button = st.columns([4, 1])
@@ -588,6 +597,7 @@ with tab_search:
     with col_refresh:
         if st.button("🔄 단가표 즉시 새로고침", use_container_width=True):
             get_gs_data.clear()
+            get_hw_search_data.clear()
             st.rerun()
 
     try:
@@ -595,6 +605,28 @@ with tab_search:
     except Exception as exc:
         df_gs = pd.DataFrame()
         st.error(f"Google Sheets 단가표를 읽지 못했습니다: {exc}")
+
+    # 철물·소모품 판매가를 단가표에 합친다 (원본 시트는 건드리지 않음)
+    try:
+        df_hw, hw_src = get_hw_search_data()
+    except Exception as exc:
+        df_hw, hw_src = pd.DataFrame(), ""
+        st.warning(f"철물 단가를 읽지 못했습니다: {exc}")
+
+    kind_filter = st.radio(
+        "자재 종류",
+        ["전체", "판재·건축자재", "철물·소모품"],
+        horizontal=True,
+        key="tab_search_kind",
+    )
+    parts = []
+    if kind_filter in ("전체", "판재·건축자재") and not df_gs.empty:
+        parts.append(df_gs[["category", "item_type", "name", "price", "remark"]])
+    if kind_filter in ("전체", "철물·소모품") and not df_hw.empty:
+        parts.append(df_hw)
+    df_gs = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    if not df_hw.empty and kind_filter != "판재·건축자재":
+        st.caption(f"철물·소모품 {len(df_hw) // 2:,}개 품목 포함 · 판매가 = 매입가 × 1.133(수입상) / 1.177(합판상) · 출처: {hw_src}")
 
     if not df_gs.empty:
         col_filter, col_search = st.columns([1, 2])
@@ -607,7 +639,7 @@ with tab_search:
         with col_search:
             search_kw = st.text_input(
                 "자재명 / 규격 검색",
-                placeholder="예: 멀바우, MDF, OSB...",
+                placeholder="예: 멀바우, MDF, OSB, 실리콘, 타카핀...",
                 key="tab_search_keyword",
             )
 
@@ -762,6 +794,7 @@ with tab_edit:
                 st.error(f"수정사항 저장에 실패했습니다: {exc}")
     else:
         st.info("수정할 단가 데이터가 없거나 Google Sheets를 읽지 못했습니다.")
+
 
 # --- 탭 5: AI 품목 일괄등록 ---
 with tab_bulk:
