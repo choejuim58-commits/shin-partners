@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-21 08:40"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
+VERSION = "2026-12-22 16:30"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -65,7 +65,7 @@ SEED_RULES = pd.DataFrame(
         ["투바이", None, None, "(A급);LVL", "S급", "A급", "Y", "소송투바이 기본은 일반, (S급)은 코드의 (A급), LVL은 적었을 때만"],
         ["이보드", None, None, "도장용", "", "", "Y", "이보드는 단 포장이 기본, 도장용은 적었을 때만"],
         ["글라스울", None, None, "", "글라스울", "그라스울", "Y", "글라스울=그라스울"],
-        ["고무나무", None, None, "!(사이드);!중국산", "", "", "Y", "고무나무는 항상 (탑)"],
+        ["고무나무", None, None, "!(사이드);중국산", "집성목", "(탑)", "Y", "고무나무는 항상 (탑), 중국산은 적었을 때만 그 단가. 코드에는 '집성목' 대신 '고무나무(탑)'으로 저장"],
         ["각재", None, None, "!솔리드", "", "", "Y", "라왕 각재는 항상 집성"],
         ["방부목", None, None, "크로바", "", "", "Y", "방부목은 일반 (크로바는 적었을 때만)"],
         ["방부데크", None, None, "!무방부", "", "", "Y", "방부데크는 무방부 데크재가 아님"],
@@ -188,6 +188,8 @@ def clean_notes(line: str, ignore_words: list[str]) -> str:
     out = re.sub(r"\s+", " ", re.sub(r"\(([^)]*)\)", repl, line)).strip()
     for a, b in NAME_SYNONYMS.items():
         out = out.replace(a, b)
+    # 길이 '자' 단위: 1자 = 300mm (8자 → 2400, 9자 → 2700). '2자몰딩'처럼 품명에 붙은 경우는 그대로
+    out = re.sub(r"(?<![\d.A-Za-z가-힣])(\d{1,2})\s*자(?![가-힣A-Za-z])", lambda mm: str(int(mm.group(1)) * 300), out)
     out = re.sub(r"(?<=[가-힣\s])집성(?=\s|\d|$)", "집성목", out)     # '삼나무 집성 12' → 삼나무 집성목 12
     # 합성데크 색: '다크'만 적으면 다크브라운, '그레이'는 다크그레이
     out = re.sub(r"다크(?!\s*(?:브라운|그레이))", "다크브라운", out)
@@ -661,6 +663,12 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         for i in mp:
             cs = set(str(pp0.loc[i, "_code"]).split("|")) - {""}
             codes = codes | cs if cs else codes | {"?"}   # 코드가 없는 행이 섞이면 확정하지 않는다
+        if "?" not in codes and len(codes) > 1:
+            # 한 단가 행에 코드가 여러 개(예: 풀MLH와 라왕합판이 같은 가격)면 입력한 이름과 맞는 코드만 남긴다
+            def _name_ok(c):
+                sub = pool[pool["품목코드"].astype(str) == c]
+                return bool(find_candidates(sub, tokens_alt, [], [])) if not sub.empty else False
+            codes = {c for c in codes if _name_ok(c)} or codes
         if len(codes) == 1 and "?" not in codes:
             hit = [i for i in pool.index if str(pool.loc[i, "품목코드"]) == next(iter(codes))]
             if len(hit) == 1:
@@ -759,9 +767,11 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
             pc = price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all)
             if "_code" in pp.columns and code:
                 # 품목코드가 정해졌으면 같은 코드의 단가 행으로 좁히거나(여러 건), 찾는다(없을 때)
-                has = lambda i: code in str(pp.loc[i, "_code"]).split("|")
+                ccol = "_pcode" if "_pcode" in pp.columns else "_code"
+                has = lambda i: code in str(pp.loc[i, ccol]).split("|")
                 by_code = [i for i in pp.index if has(i)]
-                if by_code and (not pc or len({pp.loc[i, "_price"] for i in pc}) > 1):
+                if by_code:
+                    # 대조표에 이 코드로 연결된 단가 행이 있으면 그 행을 우선 (이름이 비슷한 다른 행보다)
                     pc = [i for i in pc if has(i)] or by_code
             vals = {(None if pd.isna(pp.loc[i, "_price"]) else int(pp.loc[i, "_price"])) for i in pc}
             if len(vals) == 1 and None not in vals:
@@ -913,7 +923,9 @@ def prepare_price_df(df_gs: pd.DataFrame, code_map: pd.DataFrame | None = None) 
     d = df_gs.copy()
     d["구분"] = d["category"].astype(str).str.strip()
     # 비고(일반/방수/방화, 탑집성, 중국산 등)도 품목을 가르는 정보라 검색 문구에 포함한다
-    d["_text"] = (d["item_type"].astype(str) + " " + d["name"].astype(str) + " "
+    # 단가표 규격의 소수점을 쉼표로 잘못 적은 경우(4,8x1220x2440) 바로잡아서 비교
+    _nm = d["name"].astype(str).str.replace(r"(\d),(\d)(?=\s*[xX×*])", r"\1.\2", regex=True)
+    d["_text"] = (d["item_type"].astype(str) + " " + _nm + " "
                   + d["remark"].astype(str)).str.replace(r"\s+", " ", regex=True).str.strip()
 
     def to_price(v):
@@ -928,18 +940,39 @@ def prepare_price_df(df_gs: pd.DataFrame, code_map: pd.DataFrame | None = None) 
     d["_type"] = d["item_type"].astype(str).str.strip()
     cols = ["구분", "_text", "_price", "_type"]
     if code_map is not None and not code_map.empty:
+        # 시트 글자가 조금 달라도(띄어쓰기·4,8/4.8·x/X/×·비고 수정) 같은 행으로 찾도록 정규화해서 대조
+        def nk(v):
+            v = str(v).strip().lower()
+            v = re.sub(r"(\d),(\d)", r"\1.\2", v)
+            v = re.sub(r"[×*]", "x", v)
+            return re.sub(r"\s+", "", v)
         lut: dict = {}
+        plut: dict = {}       # 단가만 빌려 쓰는 코드 (검색어 칸에 '#단가만')
         hint: dict = {}
+        lut2: dict = {}       # 비고가 달라졌을 때 쓰는 (품목, 규격) 대조
+        plut2: dict = {}
         for _, r in code_map.iterrows():
-            k = (r["item_type"], r["name"], r["remark"])
+            k = (nk(r["item_type"]), nk(r["name"]), nk(r["remark"]))
+            k2 = k[:2]
+            if "검색어" in code_map.columns and str(r["검색어"]).strip() == "#단가만":
+                plut.setdefault(k, []).append(r["품목코드"])
+                plut2.setdefault(k2, set()).add(r["품목코드"])
+                continue
             lut.setdefault(k, []).append(r["품목코드"])
+            lut2.setdefault(k2, set()).add(r["품목코드"])
             if "검색어" in code_map.columns and r["검색어"]:
                 hint[k] = r["검색어"]
-        keys = [(str(a).strip(), str(b).strip(), str(c).strip())
-                for a, b, c in zip(d["item_type"], d["name"], d["remark"])]
-        d["_code"] = ["|".join(dict.fromkeys(lut.get(k, []))) for k in keys]
+        keys = [(nk(a), nk(b), nk(c)) for a, b, c in zip(d["item_type"], d["name"], d["remark"])]
+
+        def get(tab, tab2, k):
+            if k in tab:
+                return tab[k]
+            alt = tab2.get(k[:2], set())
+            return sorted(alt) if len(alt) == 1 else []
+        d["_code"] = ["|".join(dict.fromkeys(get(lut, lut2, k))) for k in keys]
+        d["_pcode"] = ["|".join(dict.fromkeys(get(lut, lut2, k) + get(plut, plut2, k))) for k in keys]
         d["_text"] = [(t + " " + hint[k]).strip() if k in hint else t for t, k in zip(d["_text"], keys)]
-        cols.append("_code")
+        cols += ["_code", "_pcode"]
     return d[cols]
 
 
