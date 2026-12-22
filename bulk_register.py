@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-22 16:30"   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
+VERSION = "2026-12-22 17:00"
+SHOW_ADMIN = False   # True로 바꾸면 품목코드 목록·규격 프로필·변환 규칙·메모 규칙이 다시 보임   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
 UNIT = r"(개|장|단|본|매|롤|박스|세트|조|봉|갑|통|팩|묶음|EA|ea|pcs|PCS)"
@@ -767,8 +768,13 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
             pc = price_rows(pp, tokens, tokens_alt, t_input, ft, fw, fl, excl, typed_all)
             if "_code" in pp.columns and code:
                 # 품목코드가 정해졌으면 같은 코드의 단가 행으로 좁히거나(여러 건), 찾는다(없을 때)
-                ccol = "_pcode" if "_pcode" in pp.columns else "_code"
-                has = lambda i: code in str(pp.loc[i, ccol]).split("|")
+                # 철물 단가 행은 _pcode가 비어 있으므로(_code만 있음) 둘 다 본다
+                def has(i):
+                    cs = set()
+                    for c in ("_pcode", "_code"):
+                        if c in pp.columns and not pd.isna(pp.loc[i, c]):
+                            cs |= set(str(pp.loc[i, c]).split("|"))
+                    return code in cs
                 by_code = [i for i in pp.index if has(i)]
                 if by_code:
                     # 대조표에 이 코드로 연결된 단가 행이 있으면 그 행을 우선 (이름이 비슷한 다른 행보다)
@@ -1017,14 +1023,17 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
 
     division = st.radio("① 구분 선택 (필수)", DIVISIONS, index=None, horizontal=True, key="bulk_div")
     code_file = default_code_file()
-    with st.expander("② 품목코드 목록 " + ("(저장된 파일 사용 중)" if code_file else "— 저장된 파일 없음, 업로드 필요")):
+    # 관리용 설정(품목코드 목록·규격 프로필·변환 규칙·메모 규칙)은 화면에 숨김. 다시 보이려면 SHOW_ADMIN = True
+    if SHOW_ADMIN or not code_file:
+      with st.expander("품목코드 목록 " + ("(저장된 파일 사용 중)" if code_file else "— 저장된 파일 없음, 업로드 필요"),
+                       expanded=not code_file):
         st.caption("저장된 목록: GitHub의 item_codes.xlsx. 품목이 바뀌면 새 엑셀을 같은 이름(item_codes.xlsx)으로 "
                    "GitHub에 올리면 계속 반영됩니다. 아래 업로드는 이번 작업에만 적용됩니다.")
         up = st.file_uploader("다른 품목코드 엑셀로 바꾸기 (이번 작업만)", type=["xls", "xlsx"], key="bulk_code")
         if up is not None:
             code_file = up
     text = st.text_area(
-        "③ 품목 입력 (한 줄에 하나)", height=160, key="bulk_text",
+        "② 품목 입력 (한 줄에 하나)", height=160, key="bulk_text",
         placeholder="멀바우 계단재 30T 5개\n오꾸메 17.5 = 3장\n히노끼 루바(유절) 2400 = 3단",
     )
 
@@ -1039,7 +1048,8 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
             except Exception:
                 pass
         st.session_state["bulk_profiles"] = prof
-    with st.expander("⚙️ 규격 프로필 DB (관리자 승인 규격)"):
+    if SHOW_ADMIN:
+      with st.expander("⚙️ 규격 프로필 DB (관리자 승인 규격)"):
         edited = st.data_editor(st.session_state["bulk_profiles"], num_rows="dynamic",
                                 use_container_width=True, key="bulk_prof_editor")
         st.session_state["bulk_profiles"] = edited
@@ -1052,12 +1062,14 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
 
     if "bulk_rules" not in st.session_state:
         st.session_state["bulk_rules"] = SEED_RULES.copy()
-    with st.expander("🔁 승인된 규격 변환 규칙 (승인여부=Y 만 적용)"):
+    if SHOW_ADMIN:
+      with st.expander("🔁 승인된 규격 변환 규칙 (승인여부=Y 만 적용)"):
         st.session_state["bulk_rules"] = st.data_editor(
             st.session_state["bulk_rules"], num_rows="dynamic",
             use_container_width=True, key="bulk_rules_editor")
 
-    with st.expander("📝 입력 메모 규칙"):
+    if SHOW_ADMIN:
+      with st.expander("📝 입력 메모 규칙"):
         st.text_input("무시할 괄호 메모 (쉼표로 구분)", value=IGNORE_NOTES_DEFAULT, key="bulk_ignore",
                       help="예: (한국목재), (은딱지 제품)처럼 품목이 아닌 설명. (10단), (8자)처럼 숫자+단위 메모는 자동으로 무시합니다.")
         st.caption("‘오크’처럼 숫자 없는 줄 아래의 ‘18= 8’은 ‘오크 집성목 18T = 8’로 읽습니다. 빈 줄에서 끝납니다.")
@@ -1073,7 +1085,7 @@ def render_bulk_tab(df_gs: pd.DataFrame, conn=None) -> None:
             return
         if len(code_df) < 50:
             st.error(
-                f"② 파일에서 품목이 {len(code_df)}건만 읽혔습니다. 품목코드 목록 파일이 아닌 것 같습니다 "
+                f"품목코드 파일에서 품목이 {len(code_df)}건만 읽혔습니다. 품목코드 목록 파일이 아닌 것 같습니다 "
                 "(품목거래일괄등록 양식이 아니라 ‘품목_및_품목코드_정리.xlsx’ 같은 품목명·품목코드 목록을 올려 주세요)."
             )
             return
