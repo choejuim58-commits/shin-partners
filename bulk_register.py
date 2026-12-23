@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-22 17:00"
+VERSION = "2026-12-23 14:10"
 SHOW_ADMIN = False   # True로 바꾸면 품목코드 목록·규격 프로필·변환 규칙·메모 규칙이 다시 보임   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
@@ -165,6 +165,7 @@ def extract_spec(text: str):
 # 입력 전처리: 괄호 메모 제거, 머리글(오크) + 숫자줄(18= 8) 합치기
 # ---------------------------------------------------------
 IGNORE_NOTES_DEFAULT = "한국목재,은딱지"
+BRANDS = [("LUVIA|루비아", "LUVIA"), ("ANAIKA|아나이카", "ANAIKA")]
 HEADER_WOODS = ("오크", "애쉬", "멀바우", "라왕", "미송", "히노끼", "아카시아", "고무나무", "삼나무")
 
 
@@ -184,6 +185,10 @@ def clean_notes(line: str, ignore_words: list[str]) -> str:
         if re.fullmatch(rf"\d+\s*(단|자|척|개|장|롤|박스|묶음)", c) or c.endswith("제품"):
             return " "
         return m.group(0)
+    # 구조재 제품(브랜드)은 단가가 달라 남겨 둔다: (LUVIA)·루비아 → LUVIA, (ANAIKA)·아나이카 → ANAIKA
+    for pat, b in BRANDS:
+        line = re.sub(rf"\(\s*(?:{pat})\s*\)|(?:{pat})", f" {b} ", line, flags=re.I)
+    line = re.sub(r"\s+", " ", line).strip()
     # 수량 뒤에 붙은 괄호는 사람·현장 메모: '= 4개(서준)'
     line = re.sub(rf"({NUM}\s*{UNIT}?)\s*\([^)]*\)\s*$", r"\1", line) if re.search(r"[=＝\-]", line) else line
     out = re.sub(r"\s+", " ", re.sub(r"\(([^)]*)\)", repl, line)).strip()
@@ -191,6 +196,7 @@ def clean_notes(line: str, ignore_words: list[str]) -> str:
         out = out.replace(a, b)
     # 길이 '자' 단위: 1자 = 300mm (8자 → 2400, 9자 → 2700). '2자몰딩'처럼 품명에 붙은 경우는 그대로
     out = re.sub(r"(?<![\d.A-Za-z가-힣])(\d{1,2})\s*자(?![가-힣A-Za-z])", lambda mm: str(int(mm.group(1)) * 300), out)
+    out = re.sub(r"아이소(?!핑크)", "아이소핑크", out)                 # '아이소 50티' → 아이소핑크 50티
     out = re.sub(r"(?<=[가-힣\s])집성(?=\s|\d|$)", "집성목", out)     # '삼나무 집성 12' → 삼나무 집성목 12
     # 합성데크 색: '다크'만 적으면 다크브라운, '그레이'는 다크그레이
     out = re.sub(r"다크(?!\s*(?:브라운|그레이))", "다크브라운", out)
@@ -215,6 +221,9 @@ def preprocess_lines(text: str, ignore_notes: str = IGNORE_NOTES_DEFAULT) -> lis
         if m and header:
             base = f"{header} 집성목" if header in HEADER_WOODS else header
             out.append(f"{base} {m.group(1)}T = {m.group(2)}{m.group(3) or ''}")
+        elif header and re.match(r"\d", line):
+            # 머리글 아래 규격만 적은 줄: '마감재' + '19*90 = 20개' → '마감재 19*90 = 20개'
+            out.append(f"{header} {line}")
         elif not re.search(r"\d", line):
             header = line
         else:
@@ -853,8 +862,31 @@ def _apply_container_conversion(res: dict, hw: pd.DataFrame | None) -> dict:
 def analyze_line(raw: str, division: str, profiles: pd.DataFrame, code_df: pd.DataFrame,
                  price_df: pd.DataFrame | None, rules: pd.DataFrame | None = None,
                  hw: pd.DataFrame | None = None, force_code: str = "") -> dict:
+    brand = None
+    for _, b in BRANDS:
+        if re.search(rf"(?<![A-Za-z]){b}(?![A-Za-z])", raw):
+            brand = b
+            raw = re.sub(rf"\s*(?<![A-Za-z]){b}(?![A-Za-z])", "", raw).strip()
+    pdf = price_df
+    others = [b for _, b in BRANDS if b != brand]
+    if pdf is not None and not pdf.empty:
+        if brand:
+            # 적은 제품의 단가 행만 남긴다 (다른 제품명이 적힌 행은 뺌)
+            pdf = pdf[~pdf["_text"].str.contains("|".join(others), case=False, na=False)]
     res = _apply_container_conversion(
-        _analyze_core(raw, division, profiles, code_df, price_df, rules, hw, force_code), hw)
+        _analyze_core(raw, division, profiles, code_df, pdf, rules, hw, force_code), hw)
+    if brand:
+        res["원본 입력"] = f"{res['원본 입력']} ({brand})"
+        if res.get("단가") is not None:
+            res["메모"] = "; ".join(x for x in (f"{brand} 단가 적용", res.get("메모", "")) if x)
+    elif res.get("단가") is None and res.get("품목코드") and pdf is not None and not pdf.empty:
+        pp = pdf[(pdf["구분"] == division)]
+        hit = pp[pp["_text"].str.contains("LUVIA|ANAIKA", case=False, na=False)]
+        if "_code" in pp.columns:
+            hit = hit[[res["품목코드"] in str(c).split("|") for c in hit.get("_pcode", hit["_code"]).fillna("")]] \
+                if len(hit) and hit.get("_pcode", hit["_code"]).fillna("").str.contains(res["품목코드"], regex=False).any() else hit.iloc[0:0]
+        if len(hit) > 1:
+            res["메모"] = "LUVIA·ANAIKA 단가가 달라 빈칸 — 단가를 직접 넣거나 제품명(루비아/아나이카)을 적어 주세요"
     res.setdefault("코드 품목명", "")
     res.setdefault("후보", [])
     note = parse_line(raw).note
