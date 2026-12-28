@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-23 14:10"
+VERSION = "2026-12-28 10:40"
 SHOW_ADMIN = False   # True로 바꾸면 품목코드 목록·규격 프로필·변환 규칙·메모 규칙이 다시 보임   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
@@ -912,7 +912,7 @@ def load_code_db(file) -> pd.DataFrame:
         div_col = next((c for c in df.columns if str(c).strip() in ("구분", "분류")), None)
         sheet_div = next((d for d in DIVISIONS if d in sh), None)
         out = pd.DataFrame({
-            "품목코드": df[code_col].str.replace("\uf8f7", "0", regex=False).str.strip(),  # 사용자 확인: 깨진 문자=0
+            "품목코드": df[code_col].str.replace("\uf8f7", " ", regex=False).str.strip(),  # 사용자 확인: 깨진 문자=띄어쓰기 ('00000 0323')
             "_text": df[name_cols].agg(" ".join, axis=1).str.strip(),
         })
         if sheet_div:
