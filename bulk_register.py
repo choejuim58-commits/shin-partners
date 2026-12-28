@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-28 12:00"
+VERSION = "2026-12-28 14:10"
 SHOW_ADMIN = False   # True로 바꾸면 품목코드 목록·규격 프로필·변환 규칙·메모 규칙이 다시 보임   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
@@ -720,10 +720,21 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
     elif not cands:
         status = "미등록"
         cand_list = suggest_similar(pool, p.name)
-        other = code_df[~code_df["구분"].isin([division, "*"])]
-        oc = find_candidates(other, tokens_alt, hard, soft)
-        hint = f" (참고: 다른 구분에 유사 품목 {len(oc)}건 — 자동 매칭 안 함)" if oc else ""
-        issues.append(f"'{division}' 품목코드에 없음{hint}")
+        # 기본 규격(예: 합판 4×8)으로 채운 폭·길이 때문에 못 찾은 경우: 같은 두께의 다른 규격 코드를 먼저 보여 준다
+        same_t = []
+        if soft and (w is None or l is None):
+            same_t = [i for i in find_candidates(pool, tokens_alt, hard, [], None, False)
+                      if not any(x in str(pool.loc[i, "_text"]) for x in excl_always + list(excl))]
+        if same_t:
+            st_list = [(str(pool.loc[i, "품목코드"]), str(pool.loc[i, "_text"])) for i in same_t[:10]]
+            cand_list = st_list + [c for c in cand_list if c not in st_list]
+            shown = " / ".join(f"{c}({n})" for c, n in st_list[:4])
+            issues.append(f"기본 규격({fmt(fw)}×{fmt(fl)}) 코드 없음 — 같은 두께 다른 규격만 있음, 선택 필요: {shown}")
+        else:
+            other = code_df[~code_df["구분"].isin([division, "*"])]
+            oc = find_candidates(other, tokens_alt, hard, soft)
+            hint = f" (참고: 다른 구분에 유사 품목 {len(oc)}건 — 자동 매칭 안 함)" if oc else ""
+            issues.append(f"'{division}' 품목코드에 없음{hint}")
     elif len(cands) > 1:
         cand_list = [(str(pool.loc[i, "품목코드"]), str(pool.loc[i, "_text"])) for i in cands[:30]]
         shown = " / ".join(f"{pool.loc[i, '품목코드']}({pool.loc[i, '_text']})" for i in cands[:4])
