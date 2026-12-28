@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import pandas as pd
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "2026-12-28 10:40"
+VERSION = "2026-12-28 12:00"
 SHOW_ADMIN = False   # True로 바꾸면 품목코드 목록·규격 프로필·변환 규칙·메모 규칙이 다시 보임   # 화면 맨 위에 표시: GitHub에 최신 파일이 올라갔는지 확인용
 
 NUM = r"\d+(?:\.\d+)?"
@@ -732,8 +732,7 @@ def _analyze_core(raw: str, division: str, profiles: pd.DataFrame,
         row = pool.loc[cands[0]]
         code, code_name = str(row["품목코드"]), str(row["_text"])
         cand_list = [(code, code_name)]
-        if re.search(r"[\ue000-\uf8ff]", code):
-            issues.append("품목코드에 깨진 문자가 있어 자동 사용 불가 — 원본 코드 확인 필요")
+        # 미송 반봉 등 ERP 코드에는 특수문자(U+F8F7)가 실제로 들어 있으므로 그대로 사용 (ERP 내보내기 파일로 확인)
         _, ct, cw, cl, _ = extract_spec(code_name)
         if not re.search(r"\d\s*[*xX×]\s*\d", code_name.split("|")[-1]):
             ct = cw = cl = None        # 규격 표기가 없는 품목(본드 205 등)은 숫자를 규격으로 보지 않는다
@@ -912,7 +911,7 @@ def load_code_db(file) -> pd.DataFrame:
         div_col = next((c for c in df.columns if str(c).strip() in ("구분", "분류")), None)
         sheet_div = next((d for d in DIVISIONS if d in sh), None)
         out = pd.DataFrame({
-            "품목코드": df[code_col].str.replace("\uf8f7", " ", regex=False).str.strip(),  # 사용자 확인: 깨진 문자=띄어쓰기 ('00000 0323')
+            "품목코드": df[code_col].str.strip(),  # ERP 코드에 특수문자(U+F8F7)가 실제로 들어 있음 → 그대로 둔다 ('00000\uf8f70323')
             "_text": df[name_cols].agg(" ".join, axis=1).str.strip(),
         })
         if sheet_div:
