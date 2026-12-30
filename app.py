@@ -141,11 +141,11 @@ def format_price(value: Any) -> str:
 # ---------------------------------------------------------
 URL_PANEL = (
     "https://1drv.ms/x/c/e159fcf2d96e4b60/"
-    "IQD9uLWkE5c7QYgaIwIL_YOgAfq_SOnucQ6LYqj58PDDqPg?e=HP4KZH"
+    "IQD9uLWkE5c7QYgaIwIL_YOgAaiSI93c5cmFYvR-92g1c-I?e=g0PhYg"
 )
 URL_BUILDING = (
     "https://1drv.ms/x/c/e159fcf2d96e4b60/"
-    "IQBMeXt0XDmHT4f-A042xKnQAVl576fJOGz2wN8KgN3hd5Q?e=6X3Y1o"
+    "IQBMeXt0XDmHT4f-A042xKnQAeQ0rl91NJlxCrLbLx75TSc?e=aQi4zT"
 )
 TARGET_SHEET = "2026.12"
 
